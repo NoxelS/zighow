@@ -45,24 +45,13 @@ pub fn build(b: *std.Build) void {
     });
     const build_options_module = build_options.createModule();
 
-    const exe = b.addExecutable(.{
-        .name = "zighow",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &imports,
-        }),
-    });
-    b.installArtifact(exe);
-
     // `src/langref.zig`, `src/grammar.zig`, `src/guidance.zig` (which
     // reaches `langref.zig`), and `src/zhg.zig` (which reaches
     // `grammar.zig`) import `html` and `corpus` by name;
     // `src/zigscan/` modules import `corpus` and `build_options` by name,
     // because relative imports would leave the subdirectory module's root;
     // `src/stdlib.zig` reaches the whole extraction stack and needs every
-    // one of them.
+    // one of them, and so do `src/main.zig` and `src/cli.zig` through it.
     const prose_imports = [_]std.Build.Module.Import{
         .{ .name = "html", .module = html_module },
         .{ .name = "corpus", .module = corpus_module },
@@ -77,12 +66,31 @@ pub fn build(b: *std.Build) void {
         .{ .name = "build_options", .module = build_options_module },
     };
 
+    const exe = b.addExecutable(.{
+        .name = "zighow",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            // `main.zig` reaches the extraction stack through `cli.zig` and
+            // `pipeline.zig`, so the executable needs every named import the
+            // stdlib test module gets.
+            .imports = &stdlib_imports,
+        }),
+    });
+    b.installArtifact(exe);
+
     const test_step = b.step("test", "Run unit and corpus tests");
     for (test_sources) |source| {
         const module_imports: []const std.Build.Module.Import =
             if (std.mem.startsWith(u8, source, "src/zigscan/"))
                 zigscan_imports[0..]
-            else if (std.mem.eql(u8, source, "src/stdlib.zig"))
+            else if (std.mem.eql(u8, source, "src/stdlib.zig") or
+            std.mem.eql(u8, source, "src/cli.zig") or
+            std.mem.eql(u8, source, "src/main.zig"))
+                // `cli.zig` and `main.zig` reach the whole extraction stack
+                // through `pipeline.zig`/`stdlib.zig`, so they need the same
+                // named imports the stdlib test module gets.
                 stdlib_imports[0..]
             else if (std.mem.eql(u8, source, "src/langref.zig") or
             std.mem.eql(u8, source, "src/grammar.zig") or
