@@ -197,15 +197,43 @@ pub fn listStdTar(tar_bytes: []const u8, allocator: std.mem.Allocator) ![]TarFil
 
     while (try iterator.next()) |entry| {
         if (entry.kind != .file) continue;
-        var contents: std.Io.Writer.Allocating = .init(allocator);
-        errdefer contents.deinit();
-        try iterator.streamRemaining(entry, &contents.writer);
-        try files.append(allocator, .{
-            .path = try allocator.dupe(u8, entry.name),
-            .data = try contents.toOwnedSlice(),
-        });
+        const file = try readTarEntry(&iterator, entry, allocator);
+        files.append(allocator, file) catch |err| {
+            allocator.free(file.path);
+            allocator.free(file.data);
+            return err;
+        };
     }
     return files.toOwnedSlice(allocator);
+}
+
+/// Reads one archive entry into owned path and data buffers. If any step
+/// fails, everything allocated so far is released before the error
+/// propagates: the flags track which side owns each buffer at each point.
+fn readTarEntry(
+    iterator: *std.tar.Iterator,
+    entry: std.tar.Iterator.File,
+    allocator: std.mem.Allocator,
+) !TarFile {
+    var contents: std.Io.Writer.Allocating = .init(allocator);
+    var data: []u8 = undefined;
+    var data_owned = false;
+    var path: []u8 = undefined;
+    var path_owned = false;
+    errdefer {
+        if (path_owned) allocator.free(path);
+        if (data_owned) allocator.free(data);
+        // A failed `toOwnedSlice` leaves the buffer with the writer; a
+        // successful one hands it to `data` and empties the writer.
+        if (!data_owned) contents.deinit();
+    }
+
+    try iterator.streamRemaining(entry, &contents.writer);
+    data = try contents.toOwnedSlice();
+    data_owned = true;
+    path = try allocator.dupe(u8, entry.name);
+    path_owned = true;
+    return .{ .path = path, .data = data };
 }
 
 /// Releases every path and data buffer inside `files`. The caller then frees

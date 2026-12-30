@@ -650,7 +650,10 @@ fn scanErrorSetDecl(
             .identifier => {
                 // A `///` doc comment directly above a member belongs to it.
                 const docs = try collectDocs(allocator, ast, t);
-                const member_path = try joinPath(allocator, container_path, name);
+                const member_path = joinPath(allocator, container_path, name) catch |err| {
+                    if (docs.len != 0) allocator.free(docs);
+                    return err;
+                };
                 const member: Decl = .{
                     .name = ast.tokenSlice(t),
                     .kind = .error_member,
@@ -672,7 +675,12 @@ fn scanErrorSetDecl(
     }
 
     const docs = try collectDocs(allocator, ast, vis.first);
-    const children = try members.toOwnedSlice(allocator);
+    // A failed `toOwnedSlice` leaves `members` intact for its errdefer; the
+    // docs still need releasing by hand.
+    const children = members.toOwnedSlice(allocator) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        return err;
+    };
     out.append(allocator, .{
         .name = name,
         .kind = .error_set,
