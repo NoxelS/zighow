@@ -1,0 +1,8 @@
+{
+  "version": "0.17.1",
+  "files": [
+    {"path": "langref.html", "url": "https://ziglang.org/documentation/0.17.1/", "bytes": 984982, "sha256": "253e0d40c3bdecdec02b19f3e19fffcd0270b1197bf86662efff2a1536a01337"},
+    {"path": "sources.tar", "url": "https://ziglang.org/documentation/0.17.1/std/sources.tar", "bytes": 17620480, "sha256": "14dd4ebe11350a8a34112fc9ed2f9948f7d0005454eba5cea582cbc07761cb73"}
+  ],
+  "counts": {"headings": 354, "pre_blocks": 833, "grammar_rules": 272, "std_files": 538, "std_bytes": 17210039}
+}

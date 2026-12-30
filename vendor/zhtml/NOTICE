@@ -1,0 +1,26 @@
+zhtml — HTML parser + CSS selector engine for Zig
+=================================================
+
+Upstream package identity, as declared by `vendor/zhtml/build.zig.zon`:
+
+  package name:  .html
+  module name:   html
+  version:       0.1.0
+  zig required:  0.17.0 or newer
+  license:       MIT (the upstream LICENSE is kept verbatim in this directory)
+
+`vendor/zhtml/` holds the complete upstream source tree, unmodified. The
+snapshot it was taken from carries no commit metadata, so the tree is pinned by
+content rather than by commit id:
+
+  files:        69
+  tree sha256:  a572de7c42bcc02847315a9f8c76e3abb273db6e32c72f9b83401a428d47cbbb
+
+The digest is sha256 over the records `relative-path NUL size NUL file-sha256
+LF`, fed in byte order of the relative paths. Any change to a vendored file
+changes the digest; the value is recorded here so a refresh can be reviewed as
+a deliberate act instead of an accident.
+
+`zighow` consumes this tree only through the `path` dependency
+`.html = .{ .path = "vendor/zhtml" }` in `build.zig.zon`, and imports it as the
+`html` module. Nothing is fetched at build or run time.

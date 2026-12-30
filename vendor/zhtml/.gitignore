@@ -1,0 +1,24 @@
+.zig-cache/
+zig-out/
+
+bench/build/
+bench/.cache/
+bench/parsers/
+bench/results/*
+bench/fixtures/*.html
+bench/runners/*/target/
+Cargo.lock
+
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+*.swp
+*.swo
+*.tmp
+*.bak
+.DS_Store
+
+# Local profiling/scratch artifacts
+.tmp_*
+perf.data*

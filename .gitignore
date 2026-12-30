@@ -2,6 +2,10 @@
 zig-out/
 zig-pkg/
 *.o
+.DS_Store
+
+# Generated knowledge graph artifacts
+knowledge.zhg
 
 # Agent design and implementation plans
 docs/
