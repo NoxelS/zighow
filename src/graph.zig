@@ -263,6 +263,27 @@ pub const Graph = struct {
         }
     }
 
+    /// Resolves `id` against canonical node ids and export aliases; both
+    /// namespaces are unique across the graph, so a hit names one node.
+    /// Returns `null` when neither index knows `id`.
+    pub fn byId(self: *const Graph, id: []const u8) ?u32 {
+        if (self.id_index.get(id)) |idx| return idx;
+        return self.alias_index.get(id);
+    }
+
+    /// Counts edges whose endpoints reference missing nodes. `addEdge`
+    /// rejects such edges at insertion, so a graph built through the public
+    /// API always reports zero; the count guards the invariant for callers
+    /// that inspect a graph after the fact.
+    pub fn danglingEdgeCount(self: *const Graph) usize {
+        const node_count = self.nodes.items.len;
+        var count: usize = 0;
+        for (self.edges.items) |edge| {
+            if (edge.src >= node_count or edge.dst >= node_count) count += 1;
+        }
+        return count;
+    }
+
     /// Kinds that may own an example through an `example_of` edge.
     fn isOwnerKind(kind: NodeKind) bool {
         return kind == .symbol or kind == .section or kind == .module or kind == .note;
@@ -527,6 +548,31 @@ test "example_of owner kinds symbol, section, module, note are accepted" {
     try g.addEdge(3, 7, .example_of, 1.0, "");
     try g.validate();
     try testing.expectEqual(@as(usize, 0), g.issues.items.len);
+}
+
+test "byId resolves canonical ids and aliases" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    const idx = try g.addNode(.{
+        .id = "std.array_list.ArrayList",
+        .kind = .symbol,
+        .title = "ArrayList",
+        .source_path = "std/array_list.zig",
+        .aliases = &.{"std.ArrayList"},
+    });
+    try testing.expectEqual(idx, g.byId("std.array_list.ArrayList").?);
+    try testing.expectEqual(idx, g.byId("std.ArrayList").?);
+    try testing.expect(g.byId("std.Nope") == null);
+    try testing.expect(g.byId("") == null);
+}
+
+test "danglingEdgeCount is zero for a graph built through the public API" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    _ = try g.addNode(.{ .id = "a", .kind = .section, .title = "A", .source_path = "a.zig" });
+    _ = try g.addNode(.{ .id = "b", .kind = .symbol, .title = "B", .source_path = "b.zig" });
+    try g.addEdge(0, 1, .contains, 1.0, "");
+    try testing.expectEqual(@as(usize, 0), g.danglingEdgeCount());
 }
 
 test "sortedEdges orders by src, kind, dst, evidence" {

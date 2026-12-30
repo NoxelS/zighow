@@ -10,7 +10,10 @@
 
 const std = @import("std");
 const html = @import("html");
-const corpus = @import("corpus.zig");
+// Named module import (provided by build.zig): a relative `corpus.zig`
+// import would pull the file into whichever module roots here, and the
+// graph assembly's module graph needs `corpus` to have exactly one owner.
+const corpus = @import("corpus");
 const testing = std.testing;
 
 /// Parse mode shared by every call: caller bytes stay untouched, and every

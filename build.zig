@@ -8,6 +8,9 @@ const test_sources = [_][]const u8{
     "src/corpus.zig",
     "src/langref.zig",
     "src/grammar.zig",
+    "src/stdlib.zig",
+    "src/concepts.zig",
+    "src/guidance.zig",
     "src/zigscan/ast.zig",
     "src/zigscan/modules.zig",
     "src/graph.zig",
@@ -30,6 +33,16 @@ pub fn build(b: *std.Build) void {
     const html_module = b.dependency("html", .{ .target = target, .optimize = optimize }).module("html");
     const imports = [_]std.Build.Module.Import{.{ .name = "html", .module = html_module }};
 
+    // `corpus` and `build_options` are named modules: every file that may be
+    // compiled into more than one module graph imports them by name, so a
+    // source file never belongs to two modules in the same graph.
+    const corpus_module = b.createModule(.{
+        .root_source_file = b.path("src/corpus.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const build_options_module = build_options.createModule();
+
     const exe = b.addExecutable(.{
         .name = "zighow",
         .root_module = b.createModule(.{
@@ -41,18 +54,24 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // `src/langref.zig`, `src/grammar.zig`, and `src/guidance.zig` (which
+    // reaches `langref.zig`) import `html` and `corpus` by name;
     // `src/zigscan/` modules import `corpus` and `build_options` by name,
-    // because relative imports would leave the subdirectory module's root.
+    // because relative imports would leave the subdirectory module's root;
+    // `src/stdlib.zig` reaches the whole extraction stack and needs every
+    // one of them.
+    const prose_imports = [_]std.Build.Module.Import{
+        .{ .name = "html", .module = html_module },
+        .{ .name = "corpus", .module = corpus_module },
+    };
     const zigscan_imports = [_]std.Build.Module.Import{
-        .{
-            .name = "corpus",
-            .module = b.createModule(.{
-                .root_source_file = b.path("src/corpus.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        },
-        .{ .name = "build_options", .module = build_options.createModule() },
+        .{ .name = "corpus", .module = corpus_module },
+        .{ .name = "build_options", .module = build_options_module },
+    };
+    const stdlib_imports = [_]std.Build.Module.Import{
+        .{ .name = "html", .module = html_module },
+        .{ .name = "corpus", .module = corpus_module },
+        .{ .name = "build_options", .module = build_options_module },
     };
 
     const test_step = b.step("test", "Run unit and corpus tests");
@@ -60,6 +79,12 @@ pub fn build(b: *std.Build) void {
         const module_imports: []const std.Build.Module.Import =
             if (std.mem.startsWith(u8, source, "src/zigscan/"))
                 zigscan_imports[0..]
+            else if (std.mem.eql(u8, source, "src/stdlib.zig"))
+                stdlib_imports[0..]
+            else if (std.mem.eql(u8, source, "src/langref.zig") or
+            std.mem.eql(u8, source, "src/grammar.zig") or
+            std.mem.eql(u8, source, "src/guidance.zig"))
+                prose_imports[0..]
             else
                 imports[0..];
         const tests = b.addTest(.{

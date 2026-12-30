@@ -220,6 +220,11 @@ const BuildCtx = struct {
     }
 };
 
+/// The tar member path of `std.zig`, the only file that contributes export
+/// entries. Public so graph assembly classifies std.zig re-exports the same
+/// way the export map resolves them.
+pub const std_root_path = std_std_zig_path;
+
 const std_std_zig_path = "std/std.zig";
 
 /// Appends dotted member names onto a target's canonical path. Only module
@@ -246,8 +251,9 @@ fn joinFields(alloc: std.mem.Allocator, fields: []const []const u8) error{OutOfM
 
 /// The source-relative module path of a tar member: `std/array_list.zig`
 /// becomes `std.array_list`, `std/fs/File.zig` becomes `std.fs.File`, and
-/// `std/std.zig` itself is the `std` module.
-fn modulePathOf(alloc: std.mem.Allocator, tar_path: []const u8) error{OutOfMemory}!?[]const u8 {
+/// `std/std.zig` itself is the `std` module. Public so the graph assembly
+/// can key module nodes by the same identity the export map resolves to.
+pub fn modulePathOf(alloc: std.mem.Allocator, tar_path: []const u8) error{OutOfMemory}!?[]const u8 {
     const prefix = "std/";
     if (!std.mem.startsWith(u8, tar_path, prefix)) return null;
     var stem = tar_path[prefix.len..];

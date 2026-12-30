@@ -8,7 +8,9 @@
 
 const std = @import("std");
 const langref = @import("langref.zig");
-const corpus = @import("corpus.zig");
+// Named module import (provided by build.zig); see langref.zig for why
+// `corpus` is imported by name instead of by relative path.
+const corpus = @import("corpus");
 const testing = std.testing;
 
 /// One grammar rule. `name` is the header identifier, `text` is the rule's
