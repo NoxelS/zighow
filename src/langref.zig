@@ -4,8 +4,9 @@
 //! `zhtml` parses the document non-destructively; this module maps the DOM
 //! onto `Section` (heading, own prose body, child sections, owned examples)
 //! and `Example` (verbatim `<pre>` text plus caption and source line).
-//! Example kind classification and formal-grammar ownership are later tasks;
-//! `grammar_text` stays empty here.
+//! It also hands over the entity-decoded `grammar.peg` block and classifies
+//! example kinds by caption and content. Formal-grammar ownership of stdlib
+//! doc examples is a later task.
 
 const std = @import("std");
 const html = @import("html");
@@ -31,6 +32,7 @@ pub const Example = struct {
     ordinal: u32,
     code: []const u8,
     caption: []const u8,
+    /// Kind assigned by `classifyExamples`; stays `.other` until it runs.
     kind: ExampleKind,
     source_line: usize,
 };
@@ -57,8 +59,10 @@ pub const Diagnostic = struct {
 pub const LanguageReference = struct {
     sections: []Section,
     examples: []Example,
-    /// Raw text of the PEG grammar block. Owned by the grammar-extraction
-    /// task; the section adapter leaves it empty.
+    /// Entity-decoded text of the `grammar.peg` block: the `<pre>` of the
+    /// first figure captioned `peg-cap`. Empty when the document has no such
+    /// figure, which also produces a diagnostic. Owned by the allocator
+    /// whenever non-empty.
     grammar_text: []const u8,
     diagnostics: []Diagnostic,
     /// The allocator that owns every slice above, kept so `deinit` can free.
@@ -88,8 +92,9 @@ pub const LanguageReference = struct {
         self.allocator.free(self.examples);
         for (self.diagnostics) |d| self.allocator.free(d.message);
         self.allocator.free(self.diagnostics);
-        // `grammar_text` is a static empty literal until the grammar task
-        // owns it; there is nothing to free here.
+        // An empty `grammar_text` is the static not-found marker; any other
+        // value is allocator-owned and must be released.
+        if (self.grammar_text.len > 0) self.allocator.free(self.grammar_text);
         self.* = undefined;
     }
 };
@@ -236,13 +241,117 @@ pub fn extract(allocator: std.mem.Allocator, html_bytes: []const u8) !LanguageRe
     }
     sections.deinit(allocator);
 
+    // The pinned grammar block: the `<pre>` of the first figure captioned
+    // `peg-cap`, entity-decoded by zhtml. A missing or reshaped wrapper is a
+    // diagnostic, never a silent empty grammar.
+    var grammar_text: []const u8 = "";
+    var diagnostics = std.ArrayList(Diagnostic).empty;
+    errdefer {
+        for (diagnostics.items) |d| allocator.free(d.message);
+        diagnostics.deinit(allocator);
+    }
+    {
+        var cap_query = doc.query("figcaption.peg-cap");
+        const captions = try cap_query.collect(allocator);
+        defer allocator.free(captions);
+        const figure: ?Node = if (captions.len > 0) captions[0].parentNode() else null;
+        const pre: ?Node = if (figure) |fig| findPre(fig) else null;
+        if (pre) |pre_node| {
+            const text = try ownedText(pre_node, .{ .normalize_whitespace = false, .unescape = true }, allocator);
+            if (text.len == 0) {
+                allocator.free(text);
+                try diagnostics.append(allocator, .{ .message = try allocator.dupe(u8, "the peg-cap grammar block is empty") });
+            } else {
+                grammar_text = text;
+            }
+        } else {
+            try diagnostics.append(allocator, .{ .message = try allocator.dupe(u8, "no figure with a peg-cap caption was found") });
+        }
+    }
+
     return .{
         .sections = out_sections,
         .examples = try examples.toOwnedSlice(allocator),
-        .grammar_text = "",
-        .diagnostics = &.{},
+        .grammar_text = grammar_text,
+        .diagnostics = try diagnostics.toOwnedSlice(allocator),
         .allocator = allocator,
     };
+}
+
+/// First `<pre>` in `root`'s subtree (including `root` itself), or `null`.
+fn findPre(root: Node) ?Node {
+    if (std.mem.eql(u8, root.tagName(), "pre")) return root;
+    var children = root.children();
+    while (children.next()) |child| {
+        if (findPre(child)) |pre| return pre;
+    }
+    return null;
+}
+
+/// Classifies every example in place, by caption first and content second:
+///
+/// - a `.zig` filename caption marks Zig code;
+/// - any line starting with `$ ` marks a shell command;
+/// - a `Shell` caption without a command line is output when the code carries
+///   compiler diagnostics, and a plain command otherwise;
+/// - diagnostics without any command line mark output;
+/// - everything else stays `.other`.
+///
+/// The classification is deterministic and allocation-free; `allocator` is
+/// accepted for future owned classification artifacts.
+pub fn classifyExamples(allocator: std.mem.Allocator, examples: []Example) void {
+    _ = allocator;
+    for (examples) |*example| {
+        example.kind = classifyOne(example.caption, example.code);
+    }
+}
+
+fn classifyOne(caption: []const u8, code: []const u8) ExampleKind {
+    if (endsWithIgnoreCase(caption, ".zig")) return .zig;
+    if (hasCommandLine(code)) return .shell;
+    if (std.ascii.eqlIgnoreCase(caption, "Shell")) {
+        return if (hasDiagnostic(code)) .output else .shell;
+    }
+    if (hasDiagnostic(code)) return .output;
+    return .other;
+}
+
+/// Whether any line of `code` starts with the shell prompt `$ `.
+fn hasCommandLine(code: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "$ ")) return true;
+    }
+    return false;
+}
+
+/// Whether any line carries a compiler-style diagnostic such as
+/// `file.zig:1:1: error: ...`. The marker must start a word, so `error.Broken`
+/// in Zig source is not a diagnostic.
+fn hasDiagnostic(code: []const u8) bool {
+    const markers = [_][]const u8{ "error: ", "warning: ", "note: ", "info: " };
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    while (lines.next()) |line| {
+        for (markers) |marker| {
+            var start: usize = 0;
+            while (std.mem.indexOf(u8, line[start..], marker)) |rel| {
+                const at = start + rel;
+                if (at == 0 or !isIdentifierByte(line[at - 1])) return true;
+                start = at + 1;
+            }
+        }
+    }
+    return false;
+}
+
+fn isIdentifierByte(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_';
+}
+
+fn endsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - needle.len ..], needle);
 }
 
 /// Registers every `<pre>` in `root`'s subtree (including `root` itself) as
@@ -624,4 +733,88 @@ test "langref: corpus counts match the pinned manifest" {
     try testing.expectEqual(r.examples.len, owned);
 
     try testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+}
+
+test "langref: every example has exactly one owner" {
+    var c = try corpus.load("vendor/zig-0.17.1", testing.allocator);
+    defer c.deinit();
+
+    var r = try extract(testing.allocator, c.langref_html);
+    defer r.deinit();
+
+    // The sum check above could hide an example owned twice while another is
+    // owned zero times; count per example instead.
+    const owners = try testing.allocator.alloc(u32, r.examples.len);
+    defer testing.allocator.free(owners);
+    @memset(owners, 0);
+    for (r.sections) |s| {
+        for (s.example_ids) |id| owners[id] += 1;
+    }
+    for (owners) |count| {
+        try testing.expectEqual(@as(u32, 1), count);
+    }
+}
+
+test "langref: grammar block text is entity-decoded" {
+    const src = try readFixture("grammar_block.html", testing.allocator);
+    defer testing.allocator.free(src);
+
+    var r = try extract(testing.allocator, src);
+    defer r.deinit();
+
+    // The raw page escapes `<-`; zhtml decoding gives grammar.parse plain PEG.
+    try testing.expectEqualStrings("Root <- Expr\n    | x", r.grammar_text);
+    try testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+
+    // The grammar block is still an example of its section, captioned by its
+    // figure caption.
+    try testing.expectEqual(@as(usize, 1), r.examples.len);
+    try testing.expectEqualStrings("grammar.peg", r.examples[0].caption);
+    try testing.expectEqualStrings(r.grammar_text, r.examples[0].code);
+}
+
+test "langref: missing grammar block produces a diagnostic" {
+    const src = try readFixture("no_grammar.html", testing.allocator);
+    defer testing.allocator.free(src);
+
+    var r = try extract(testing.allocator, src);
+    defer r.deinit();
+
+    try testing.expectEqualStrings("", r.grammar_text);
+    try testing.expectEqual(@as(usize, 1), r.diagnostics.len);
+}
+
+test "langref: empty grammar block produces a diagnostic" {
+    const src = try readFixture("empty_grammar.html", testing.allocator);
+    defer testing.allocator.free(src);
+
+    var r = try extract(testing.allocator, src);
+    defer r.deinit();
+
+    try testing.expectEqualStrings("", r.grammar_text);
+    try testing.expectEqual(@as(usize, 1), r.diagnostics.len);
+}
+
+test "langref: examples are classified by caption and content" {
+    const src = try readFixture("example_kinds.html", testing.allocator);
+    defer testing.allocator.free(src);
+
+    var r = try extract(testing.allocator, src);
+    defer r.deinit();
+
+    classifyExamples(testing.allocator, r.examples);
+
+    const expected = [_]ExampleKind{
+        .zig, // hello.zig caption
+        .shell, // Shell caption with a $ command line
+        .output, // Shell caption, no command, compiler diagnostic
+        .shell, // Shell caption, bare command, no diagnostic
+        .shell, // uncaptioned, $ command line
+        .other, // uncaptioned, plain code fragment
+        .other, // non-Zig filename caption, default
+    };
+    try testing.expectEqual(expected.len, r.examples.len);
+    for (expected, r.examples) |want, example| {
+        try testing.expectEqual(want, example.kind);
+    }
 }
