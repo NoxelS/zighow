@@ -2,3 +2,6 @@
 zig-out/
 zig-pkg/
 *.o
+
+# Agent design and implementation plans
+docs/
