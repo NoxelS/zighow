@@ -25,9 +25,10 @@ pub const Export = struct {
 };
 
 /// The export map of the std module. Owns `entries` and every string inside
-/// them, plus every collision message; released by `deinit`. `scratch` backs
-/// the extended paths `resolve` returns: those strings stay valid until the
-/// map is deinited.
+/// them, plus every collision and unresolved message; released by `deinit`.
+/// `scratch_alloc` (the allocator of the `scratch` arena) backs the extended
+/// paths `resolve` returns: those strings stay valid until the map is
+/// deinited.
 pub const ExportMap = struct {
     allocator: std.mem.Allocator,
     entries: []Export,
@@ -35,9 +36,21 @@ pub const ExportMap = struct {
     /// one alias claimed by two declarations. Every collision is recorded;
     /// resolution stays deterministic (shortest alias, then lexicographic).
     collisions: []scanner.Diagnostic,
-    scratch: std.heap.ArenaAllocator,
+    /// Public `std.zig` declarations whose alias chain is not statically
+    /// resolvable (missing import target, unknown base, cycle). They get no
+    /// entry; this channel keeps the fact from being silent.
+    unresolved: []scanner.Diagnostic,
+    scratch: *std.heap.ArenaAllocator,
+    /// Value copy of `scratch.allocator()`: allocating through it needs no
+    /// mutable receiver, so `resolve` can stay `*const`. The arena is
+    /// heap-allocated so this pointer outlives `build`'s stack frame.
+    scratch_alloc: std.mem.Allocator,
+    /// Structured OOM channel for `resolve`: its `?Export` return type cannot
+    /// carry an error, so a scratch allocation failure is counted here rather
+    /// than passing silently.
+    scratch_ooms: std.atomic.Value(u64),
 
-    pub fn deinit(self: *ExportMap) void {
+    pub fn deinit(self: *const ExportMap) void {
         for (self.entries) |entry| {
             self.allocator.free(entry.alias);
             self.allocator.free(entry.source_file);
@@ -46,8 +59,13 @@ pub const ExportMap = struct {
         self.allocator.free(self.entries);
         for (self.collisions) |collision| self.allocator.free(collision.message);
         self.allocator.free(self.collisions);
-        self.scratch.deinit();
-        self.* = undefined;
+        for (self.unresolved) |diagnostic| self.allocator.free(diagnostic.message);
+        self.allocator.free(self.unresolved);
+        // `deinit` consumes the map, and the scratch arena is the one field
+        // whose release needs a mutable receiver; the map is never const in
+        // practice, only bound to a const name.
+        @constCast(self.scratch).deinit();
+        self.allocator.destroy(self.scratch);
     }
 
     /// Resolve an alias path. Exact matches win; otherwise the longest
@@ -55,7 +73,7 @@ pub const ExportMap = struct {
     /// its canonical path (`std.fs.File` extends the `std.fs` module export).
     /// This is alias resolution, not Zig name resolution: the remainder is
     /// never verified to exist in the target file.
-    pub fn resolve(self: *ExportMap, path: []const u8) ?Export {
+    pub fn resolve(self: *const ExportMap, path: []const u8) ?Export {
         for (self.entries) |entry| {
             if (std.mem.eql(u8, entry.alias, path)) return entry;
         }
@@ -70,12 +88,19 @@ pub const ExportMap = struct {
         const rest = path[prefix.alias.len + 1 ..];
         // The extended path lives in the map's scratch arena; it stays valid
         // until `deinit`, which is how a `?Export` return can hand back a
-        // composed string without the caller owning an allocation.
+        // composed string without the caller owning an allocation. The
+        // return type cannot carry an error, so an allocation failure is
+        // recorded in the map's OOM channel instead of passing silently.
         const source_path = std.fmt.allocPrint(
-            self.scratch.allocator(),
+            self.scratch_alloc,
             "{s}.{s}",
             .{ prefix.source_path, rest },
-        ) catch return null;
+        ) catch {
+            // The counter is mutable state behind a const receiver, which is
+            // exactly what atomics are for.
+            _ = @constCast(&self.scratch_ooms).fetchAdd(1, .monotonic);
+            return null;
+        };
         return .{
             .alias = path,
             .source_file = prefix.source_file,
@@ -90,6 +115,9 @@ pub const Error = error{
     /// `std/std.zig` does not parse; an export map over a broken root file
     /// would be invented structure.
     StdParseFailed,
+    /// An allocation failed. The map is not built at all rather than built
+    /// silently incomplete: OOM never masquerades as "not an alias".
+    OutOfMemory,
 };
 
 /// A statically resolvable alias expression found in `std.zig`: either an
@@ -143,16 +171,17 @@ const BuildCtx = struct {
     /// `std.zig`'s own declarations. Returns null when the chain is not
     /// statically resolvable: a missing file, a cycle, a member access on
     /// something that is not a module, or an unknown base identifier.
-    fn resolveRef(self: *BuildCtx, ref: Ref) ?Target {
+    /// Allocation failures propagate; they are never collapsed into null.
+    fn resolveRef(self: *BuildCtx, ref: Ref) error{OutOfMemory}!?Target {
         if (ref.import_path) |import_path| {
-            const tar_path = std.fs.path.join(self.arena_alloc, &.{ "std", import_path }) catch return null;
+            const tar_path = try std.fs.path.join(self.arena_alloc, &.{ "std", import_path });
             if (findFile(self.files, tar_path) == null) return null;
-            const module_path = modulePathOf(self.arena_alloc, tar_path) orelse return null;
+            const module_path = (try modulePathOf(self.arena_alloc, tar_path)) orelse return null;
             if (ref.fields.len == 0) {
                 return .{ .source_file = tar_path, .source_path = module_path, .is_module = true };
             }
-            const dotted = joinFields(self.arena_alloc, ref.fields) orelse return null;
-            const source_path = std.fmt.allocPrint(self.arena_alloc, "{s}.{s}", .{ module_path, dotted }) catch return null;
+            const dotted = (try joinFields(self.arena_alloc, ref.fields)) orelse return null;
+            const source_path = try std.fmt.allocPrint(self.arena_alloc, "{s}.{s}", .{ module_path, dotted });
             return .{ .source_file = tar_path, .source_path = source_path, .is_module = false };
         }
 
@@ -164,20 +193,20 @@ const BuildCtx = struct {
         for (self.visiting.items) |name| {
             if (std.mem.eql(u8, name, base)) return null;
         }
-        self.visiting.append(self.arena_alloc, base) catch return null;
+        try self.visiting.append(self.arena_alloc, base);
         defer _ = self.visiting.pop();
         for (self.decls.items) |decl| {
             const init = decl.init orelse continue;
             if (!std.mem.eql(u8, decl.name, base)) continue;
-            const sub = self.resolveRef(init) orelse return null;
-            return extendTarget(self, sub, ref.fields);
+            const sub = (try self.resolveRef(init)) orelse return null;
+            return try extendTarget(self, sub, ref.fields);
         }
 
         // Any other declaration of `std.zig` (functions, plain constants,
         // containers): the alias points at the declaration itself.
         for (self.decls.items) |decl| {
             if (!std.mem.eql(u8, decl.name, base)) continue;
-            const source_path = std.fmt.allocPrint(self.arena_alloc, "std.{s}", .{base}) catch return null;
+            const source_path = try std.fmt.allocPrint(self.arena_alloc, "std.{s}", .{base});
             return .{ .source_file = std_std_zig_path, .source_path = source_path, .is_module = false };
         }
         return null;
@@ -188,37 +217,37 @@ const std_std_zig_path = "std/std.zig";
 
 /// Appends dotted member names onto a target's canonical path. Only module
 /// targets may be extended; a member of a function or plain constant is not
-/// statically resolvable here.
-fn extendTarget(ctx: *BuildCtx, sub: Target, fields: []const []const u8) ?Target {
+/// statically resolvable here. Allocation failures propagate.
+fn extendTarget(ctx: *BuildCtx, sub: Target, fields: []const []const u8) error{OutOfMemory}!?Target {
     if (fields.len == 0) return sub;
     if (!sub.is_module) return null;
-    const dotted = joinFields(ctx.arena_alloc, fields) orelse return null;
-    const source_path = std.fmt.allocPrint(ctx.arena_alloc, "{s}.{s}", .{ sub.source_path, dotted }) catch return null;
+    const dotted = (try joinFields(ctx.arena_alloc, fields)) orelse return null;
+    const source_path = try std.fmt.allocPrint(ctx.arena_alloc, "{s}.{s}", .{ sub.source_path, dotted });
     return .{ .source_file = sub.source_file, .source_path = source_path, .is_module = false };
 }
 
-fn joinFields(alloc: std.mem.Allocator, fields: []const []const u8) ?[]const u8 {
+fn joinFields(alloc: std.mem.Allocator, fields: []const []const u8) error{OutOfMemory}!?[]const u8 {
     if (fields.len == 0) return "";
-    var buf = std.ArrayList(u8).initCapacity(alloc, 64) catch return null;
-    buf.appendSlice(alloc, fields[0]) catch return null;
+    var buf = try std.ArrayList(u8).initCapacity(alloc, 64);
+    try buf.appendSlice(alloc, fields[0]);
     for (fields[1..]) |field| {
-        buf.appendSlice(alloc, ".") catch return null;
-        buf.appendSlice(alloc, field) catch return null;
+        try buf.appendSlice(alloc, ".");
+        try buf.appendSlice(alloc, field);
     }
-    return buf.toOwnedSlice(alloc) catch null;
+    return try buf.toOwnedSlice(alloc);
 }
 
 /// The source-relative module path of a tar member: `std/array_list.zig`
 /// becomes `std.array_list`, `std/fs/File.zig` becomes `std.fs.File`, and
 /// `std/std.zig` itself is the `std` module.
-fn modulePathOf(alloc: std.mem.Allocator, tar_path: []const u8) ?[]const u8 {
+fn modulePathOf(alloc: std.mem.Allocator, tar_path: []const u8) error{OutOfMemory}!?[]const u8 {
     const prefix = "std/";
     if (!std.mem.startsWith(u8, tar_path, prefix)) return null;
     var stem = tar_path[prefix.len..];
     if (!std.mem.endsWith(u8, stem, ".zig")) return null;
     stem = stem[0 .. stem.len - ".zig".len];
-    if (std.mem.eql(u8, stem, "std")) return alloc.dupe(u8, "std") catch null;
-    const out = std.fmt.allocPrint(alloc, "std.{s}", .{stem}) catch return null;
+    if (std.mem.eql(u8, stem, "std")) return try alloc.dupe(u8, "std");
+    const out = try std.fmt.allocPrint(alloc, "std.{s}", .{stem});
     for (out) |*c| {
         if (c.* == '/') c.* = '.';
     }
@@ -265,7 +294,7 @@ fn collectDecls(ast: *const std.zig.Ast, decls: *std.ArrayList(StdDecl), alloc: 
                     .line = lineOf(ast, vis_first),
                     .column = ast.tokenLocation(0, vis_first).column + 1,
                     .public = hasPub(ast, mut_token),
-                    .init = if (init_node) |init| extractRef(alloc, ast, init) else null,
+                    .init = if (init_node) |init| try extractRef(alloc, ast, init) else null,
                 });
             },
             else => continue, // comptime blocks, test blocks, and friends.
@@ -304,8 +333,9 @@ fn lineOf(ast: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) usize {
 /// Recognizes the statically resolvable alias expressions of `std.zig`:
 /// `@import("file")`, `identifier`, and dotted chains over either. Anything
 /// else (containers, if-expressions, calls, ...) is not an alias and yields
-/// null. The returned slices borrow the source buffer.
-fn extractRef(alloc: std.mem.Allocator, ast: *const std.zig.Ast, node: std.zig.Ast.Node.Index) ?Ref {
+/// null; allocation failures propagate instead of collapsing into null. The
+/// returned slices borrow the source buffer.
+fn extractRef(alloc: std.mem.Allocator, ast: *const std.zig.Ast, node: std.zig.Ast.Node.Index) error{OutOfMemory}!?Ref {
     return switch (ast.nodeTag(node)) {
         .builtin_call_two, .builtin_call_two_comma => blk: {
             // Only `@import` of a single string literal is an alias target.
@@ -322,13 +352,13 @@ fn extractRef(alloc: std.mem.Allocator, ast: *const std.zig.Ast, node: std.zig.A
         },
         .field_access => blk: {
             const data = ast.nodeData(node);
-            const base = extractRef(alloc, ast, data.node_and_token[0]) orelse break :blk null;
+            const base = (try extractRef(alloc, ast, data.node_and_token[0])) orelse break :blk null;
             const field_token = data.node_and_token[1];
             if (ast.tokenTag(field_token) != .identifier) break :blk null;
             // Append the field name to the base's chain; every intermediate
             // slice lives in the build arena, which outlives the resolution.
             const field = ast.tokenSlice(field_token);
-            const fields = alloc.alloc([]const u8, base.fields.len + 1) catch break :blk null;
+            const fields = try alloc.alloc([]const u8, base.fields.len + 1);
             @memcpy(fields[0..base.fields.len], base.fields);
             fields[base.fields.len] = field;
             break :blk Ref{
@@ -344,13 +374,20 @@ fn extractRef(alloc: std.mem.Allocator, ast: *const std.zig.Ast, node: std.zig.A
 
 /// Builds the export map from the std source archive's file list. Only
 /// `std/std.zig` contributes entries; the other files decide whether an
-/// imported target exists. Entries are sorted by alias and every alias
-/// collision is recorded in `collisions`.
+/// imported target exists. Entries are sorted by alias; every alias
+/// collision is recorded in `collisions` and every unresolvable public
+/// export in `unresolved`. Allocation failures propagate as
+/// `error.OutOfMemory` rather than yielding a silently incomplete map.
 pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !ExportMap {
     // `scratch` outlives `build`: it backs the extended paths `resolve`
-    // returns. `arena` holds every intermediate string and dies here.
-    var scratch = std.heap.ArenaAllocator.init(allocator);
+    // returns, so it is heap-allocated (a stack arena would leave
+    // `scratch_alloc` dangling when `build` returns). `arena` holds every
+    // intermediate string and dies here.
+    const scratch = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(scratch);
+    scratch.* = std.heap.ArenaAllocator.init(allocator);
     errdefer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -377,19 +414,32 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
     try collectDecls(&root_ast, &ctx.decls, arena_alloc);
 
     // Pass 2: one entry per public declaration. An alias whose chain is not
-    // statically resolvable contributes no entry; a declaration that is not
-    // an alias at all is exported at its own canonical path.
+    // statically resolvable contributes no entry but is recorded in the
+    // unresolved channel; a declaration that is not an alias at all is
+    // exported at its own canonical path.
     var rows: std.ArrayList(EntryRow) = .empty;
     errdefer rows.deinit(arena_alloc);
+    var unresolved: std.ArrayList(scanner.Diagnostic) = .empty;
+    errdefer {
+        for (unresolved.items) |diagnostic| arena_alloc.free(diagnostic.message);
+        unresolved.deinit(arena_alloc);
+    }
     for (ctx.decls.items) |decl| {
         if (!decl.public) continue;
-        const target: ?Target = if (decl.init) |ref|
-            ctx.resolveRef(ref)
-        else blk: {
+        var target: ?Target = null;
+        if (decl.init) |ref| {
+            target = try ctx.resolveRef(ref);
+            if (target == null) {
+                // The alias chain did not resolve: no entry, but the skip is
+                // recorded so it is never silent.
+                try recordUnresolved(arena_alloc, &unresolved, decl);
+                continue;
+            }
+        } else {
             const source_path = try std.fmt.allocPrint(arena_alloc, "std.{s}", .{decl.name});
-            break :blk Target{ .source_file = std_std_zig_path, .source_path = source_path, .is_module = false };
-        };
-        const t = target orelse continue;
+            target = .{ .source_file = std_std_zig_path, .source_path = source_path, .is_module = false };
+        }
+        const t = target.?;
         const alias = try std.fmt.allocPrint(arena_alloc, "std.{s}", .{decl.name});
         try rows.append(arena_alloc, .{
             .exp = .{ .alias = alias, .source_file = t.source_file, .source_path = t.source_path },
@@ -402,76 +452,18 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
     std.mem.sort(EntryRow, rows.items, {}, aliasLess);
 
     // Pass 3: collisions, in sorted-alias order so they are deterministic.
-    // Two kinds: one alias claimed by two declarations (a duplicate alias
-    // key, resolved by shortest alias then lexicographic order), and several
-    // export paths for one declaration (recorded so every colliding path
-    // stays visible; each alias still resolves to the same target).
-    var collisions: std.ArrayList(scanner.Diagnostic) = .empty;
+    // Duplicate alias keys are collapsed first (one finding per collapsed
+    // duplicate), then maximal groups of aliases sharing one target are
+    // recorded (one finding per group, not per pairwise permutation).
+    const collisions: []scanner.Diagnostic = try collapseDuplicateAliases(arena_alloc, &rows);
     errdefer {
-        for (collisions.items) |c| arena_alloc.free(c.message);
-        collisions.deinit(arena_alloc);
+        for (collisions) |collision| arena_alloc.free(collision.message);
+        arena_alloc.free(collisions);
     }
-
-    // Collapse duplicate alias keys, keeping the deterministic winner.
-    {
-        var i: usize = 0;
-        while (i + 1 < rows.items.len) {
-            if (!std.mem.eql(u8, rows.items[i].exp.alias, rows.items[i + 1].exp.alias)) {
-                i += 1;
-                continue;
-            }
-            const first = rows.items[i];
-            const second = rows.items[i + 1];
-            // Duplicate aliases are the same string, so the alias rank ties;
-            // lexicographic source_path decides.
-            const first_wins = std.mem.order(u8, first.exp.source_path, second.exp.source_path) != .gt;
-            const kept = if (first_wins) first else second;
-            const dropped = if (first_wins) second else first;
-            try collisions.append(arena_alloc, .{
-                .message = try std.fmt.allocPrint(
-                    arena_alloc,
-                    "export alias collision: '{s}' maps to both '{s}' and '{s}'; kept '{s}'",
-                    .{ kept.exp.alias, dropped.exp.source_path, kept.exp.source_path, kept.exp.source_path },
-                ),
-                .line = dropped.line,
-                .column = dropped.column,
-            });
-            _ = rows.orderedRemove(i + 1); // the rows are sorted; both share the alias
-        }
-    }
-
-    // Record many-to-one collisions: aliases sharing one target.
-    for (rows.items, 0..) |row, i| {
-        var group: std.ArrayList(usize) = .empty;
-        defer group.deinit(arena_alloc);
-        try group.append(arena_alloc, i);
-        for (i + 1..rows.items.len) |j| {
-            if (std.mem.eql(u8, rows.items[j].exp.source_file, row.exp.source_file) and
-                std.mem.eql(u8, rows.items[j].exp.source_path, row.exp.source_path))
-            {
-                try group.append(arena_alloc, j);
-            }
-        }
-        if (group.items.len < 2) continue;
-        // Deterministic winner: shortest alias, then lexicographic order.
-        var winner_idx = group.items[0];
-        for (group.items[1..]) |j| {
-            if (aliasPrecedes(rows.items[j].exp.alias, rows.items[winner_idx].exp.alias)) {
-                winner_idx = j;
-            }
-        }
-        for (group.items) |j| {
-            if (j == winner_idx) continue;
-            try collisions.append(arena_alloc, .{
-                .message = try std.fmt.allocPrint(
-                    arena_alloc,
-                    "export alias collision: '{s}' and '{s}' both resolve to '{s}'",
-                    .{ rows.items[winner_idx].exp.alias, rows.items[j].exp.alias, row.exp.source_path },
-                ),
-                .line = rows.items[j].line,
-                .column = rows.items[j].column,
-            });
-        }
+    const group_findings = try recordTargetGroups(arena_alloc, rows.items);
+    errdefer {
+        for (group_findings) |finding| arena_alloc.free(finding.message);
+        arena_alloc.free(group_findings);
     }
 
     // Materialize: every string the map owns is duplicated into the caller's
@@ -493,12 +485,24 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
         for (collision_msgs.items) |c| allocator.free(c.message);
         collision_msgs.deinit(allocator);
     }
-    for (collisions.items) |collision| {
+    for (collisions) |collision| {
         try collision_msgs.append(allocator, try dupeDiagnostic(allocator, collision));
+    }
+    for (group_findings) |finding| {
+        try collision_msgs.append(allocator, try dupeDiagnostic(allocator, finding));
+    }
+    var unresolved_msgs: std.ArrayList(scanner.Diagnostic) = .empty;
+    errdefer {
+        for (unresolved_msgs.items) |d| allocator.free(d.message);
+        unresolved_msgs.deinit(allocator);
+    }
+    for (unresolved.items) |diagnostic| {
+        try unresolved_msgs.append(allocator, try dupeDiagnostic(allocator, diagnostic));
     }
 
     const owned_entries = try entries.toOwnedSlice(allocator);
     const owned_collisions = try collision_msgs.toOwnedSlice(allocator);
+    const owned_unresolved = try unresolved_msgs.toOwnedSlice(allocator);
     // Release the parse tree and the intermediate arena before returning;
     // nothing can fail after this point.
     ast_released = true;
@@ -508,8 +512,140 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
         .allocator = allocator,
         .entries = owned_entries,
         .collisions = owned_collisions,
+        .unresolved = owned_unresolved,
         .scratch = scratch,
+        .scratch_alloc = scratch_alloc,
+        .scratch_ooms = std.atomic.Value(u64).init(0),
     };
+}
+
+/// Records a public `std.zig` declaration whose alias chain did not resolve
+/// statically. The export gets no entry; this diagnostic keeps the fact from
+/// being silent.
+fn recordUnresolved(
+    alloc: std.mem.Allocator,
+    unresolved: *std.ArrayList(scanner.Diagnostic),
+    decl: StdDecl,
+) !void {
+    const message = try std.fmt.allocPrint(
+        alloc,
+        "unresolved export alias 'std.{s}': the alias chain does not resolve statically",
+        .{decl.name},
+    );
+    try unresolved.append(alloc, .{
+        .message = message,
+        .line = decl.line,
+        .column = decl.column,
+    });
+}
+
+/// Collapses duplicate alias keys from alias-sorted rows: when one alias is
+/// claimed by two declarations, the deterministic winner is kept (duplicate
+/// aliases tie on rank, so the lexicographic `source_path` decides), the
+/// loser is dropped from `rows`, and one diagnostic is recorded per dropped
+/// duplicate. Testable on synthetic rows.
+fn collapseDuplicateAliases(
+    alloc: std.mem.Allocator,
+    rows: *std.ArrayList(EntryRow),
+) ![]scanner.Diagnostic {
+    var diagnostics: std.ArrayList(scanner.Diagnostic) = .empty;
+    errdefer {
+        for (diagnostics.items) |diagnostic| alloc.free(diagnostic.message);
+        diagnostics.deinit(alloc);
+    }
+    var i: usize = 0;
+    while (i + 1 < rows.items.len) {
+        if (!std.mem.eql(u8, rows.items[i].exp.alias, rows.items[i + 1].exp.alias)) {
+            i += 1;
+            continue;
+        }
+        const first = rows.items[i];
+        const second = rows.items[i + 1];
+        const first_wins = std.mem.order(u8, first.exp.source_path, second.exp.source_path) != .gt;
+        const kept = if (first_wins) first else second;
+        const dropped = if (first_wins) second else first;
+        try diagnostics.append(alloc, .{
+            .message = try std.fmt.allocPrint(
+                alloc,
+                "export alias collision: alias '{s}' maps to both '{s}' and '{s}'; kept '{s}'",
+                .{ kept.exp.alias, kept.exp.source_path, dropped.exp.source_path, kept.exp.source_path },
+            ),
+            .line = dropped.line,
+            .column = dropped.column,
+        });
+        // The rows are sorted, so both duplicates sit next to each other;
+        // remove whichever one lost.
+        _ = rows.orderedRemove(if (first_wins) i + 1 else i);
+    }
+    return diagnostics.toOwnedSlice(alloc);
+}
+
+/// Records many-to-one collisions from alias-sorted rows: one diagnostic per
+/// maximal group of aliases sharing a target, naming every conflicting alias
+/// and the deterministic winner (shortest alias, then lexicographic). A
+/// 3-alias group is one finding, not three pairwise permutations. Testable
+/// on synthetic rows.
+fn recordTargetGroups(
+    alloc: std.mem.Allocator,
+    rows: []const EntryRow,
+) ![]scanner.Diagnostic {
+    var diagnostics: std.ArrayList(scanner.Diagnostic) = .empty;
+    errdefer {
+        for (diagnostics.items) |diagnostic| alloc.free(diagnostic.message);
+        diagnostics.deinit(alloc);
+    }
+    const consumed = try alloc.alloc(bool, rows.len);
+    errdefer alloc.free(consumed);
+    @memset(consumed, false);
+    for (rows, 0..) |row, i| {
+        if (consumed[i]) continue;
+        var members: std.ArrayList(usize) = .empty;
+        defer members.deinit(alloc);
+        try members.append(alloc, i);
+        for (i + 1..rows.len) |j| {
+            if (consumed[j]) continue;
+            if (std.mem.eql(u8, rows[j].exp.source_file, row.exp.source_file) and
+                std.mem.eql(u8, rows[j].exp.source_path, row.exp.source_path))
+            {
+                try members.append(alloc, j);
+            }
+        }
+        if (members.items.len < 2) continue;
+        // Every member belongs to this group now; never revisit them.
+        for (members.items) |member| consumed[member] = true;
+
+        var winner = members.items[0];
+        for (members.items[1..]) |j| {
+            if (aliasPrecedes(rows[j].exp.alias, rows[winner].exp.alias)) winner = j;
+        }
+
+        // One finding for the whole group: "'A' and 'B' both resolve to
+        // 'T'; kept 'A'" for a pair, "'A', 'B', 'C' all resolve ..." beyond.
+        var message: std.ArrayList(u8) = .empty;
+        errdefer message.deinit(alloc);
+        try message.appendSlice(alloc, "export alias collision: ");
+        for (members.items, 0..) |member, idx| {
+            if (idx != 0) {
+                try message.appendSlice(alloc, if (members.items.len == 2 and idx == 1) " and " else ", ");
+            }
+            try message.append(alloc, '\'');
+            try message.appendSlice(alloc, rows[member].exp.alias);
+            try message.append(alloc, '\'');
+        }
+        try message.appendSlice(alloc, if (members.items.len == 2) " both resolve to '" else " all resolve to '");
+        try message.appendSlice(alloc, row.exp.source_path);
+        try message.appendSlice(alloc, "'; kept '");
+        try message.appendSlice(alloc, rows[winner].exp.alias);
+        try message.appendSlice(alloc, "'");
+        try diagnostics.append(alloc, .{
+            .message = try message.toOwnedSlice(alloc),
+            .line = rows[winner].line,
+            .column = rows[winner].column,
+        });
+    }
+    const result = try diagnostics.toOwnedSlice(alloc);
+    alloc.free(consumed);
+    return result;
 }
 
 fn aliasLess(_: void, a: EntryRow, b: EntryRow) bool {
@@ -542,13 +678,13 @@ fn aliasPrecedes(candidate: []const u8, incumbent: []const u8) bool {
 }
 
 /// Package-level convenience for `ExportMap.resolve`.
-pub fn resolve(map: *ExportMap, path: []const u8) ?Export {
+pub fn resolve(map: *const ExportMap, path: []const u8) ?Export {
     return map.resolve(path);
 }
 
-// Tests below. The two brief tests come first (verbatim except that `map` is
-// `var`, because `deinit` needs a mutable receiver); the rest pin the alias,
-// chain, collision, and module-path rules the export map depends on.
+// Tests below. The two brief tests come first, verbatim; the rest pin the
+// alias, chain, collision, unresolved-channel, and module-path rules the
+// export map depends on.
 const testing = std.testing;
 
 const fixture_std_zig =
@@ -586,7 +722,7 @@ fn fixtureExportMap(allocator: std.mem.Allocator) !ExportMap {
 }
 
 test "ArrayList resolves to array_list" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ArrayList").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -594,13 +730,13 @@ test "ArrayList resolves to array_list" {
 }
 
 test "collisions are visible" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     try std.testing.expect(map.collisions.len > 0);
 }
 
 test "module re-export records file and module path" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.Io").?;
     try std.testing.expectEqualStrings("std/Io.zig", e.source_file);
@@ -608,7 +744,7 @@ test "module re-export records file and module path" {
 }
 
 test "import path with a subdirectory resolves through the file" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.File").?;
     try std.testing.expectEqualStrings("std/fs/File.zig", e.source_file);
@@ -616,7 +752,7 @@ test "import path with a subdirectory resolves through the file" {
 }
 
 test "alias chains resolve through private aliases" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ChainA").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -624,7 +760,7 @@ test "alias chains resolve through private aliases" {
 }
 
 test "alias to a std.zig declaration follows the target" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ArrayListUnmanaged").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -632,7 +768,7 @@ test "alias to a std.zig declaration follows the target" {
 }
 
 test "functions declared in std.zig resolve to std.zig" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.helper").?;
     try std.testing.expectEqualStrings("std/std.zig", e.source_file);
@@ -640,7 +776,7 @@ test "functions declared in std.zig resolve to std.zig" {
 }
 
 test "member paths extend module exports" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const file = map.resolve("std.fs.File").?;
     try std.testing.expectEqualStrings("std/fs.zig", file.source_file);
@@ -652,19 +788,20 @@ test "member paths extend module exports" {
 }
 
 test "unknown paths resolve to null" {
-    var map = try fixtureExportMap(std.testing.allocator);
+    const map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     try std.testing.expect(map.resolve("std.Nope") == null);
     try std.testing.expect(map.resolve("array_list.ArrayList") == null);
 }
 
 test "entries are deterministic across builds" {
-    var first = try fixtureExportMap(std.testing.allocator);
+    const first = try fixtureExportMap(std.testing.allocator);
     defer first.deinit();
-    var second = try fixtureExportMap(std.testing.allocator);
+    const second = try fixtureExportMap(std.testing.allocator);
     defer second.deinit();
     try std.testing.expectEqualDeep(first.entries, second.entries);
     try std.testing.expectEqualDeep(first.collisions, second.collisions);
+    try std.testing.expectEqualDeep(first.unresolved, second.unresolved);
 }
 
 test "a file list without std.zig is an error" {
@@ -677,6 +814,83 @@ test "a file list without std.zig is an error" {
     );
 }
 
+test "std.zig parse failure is an error" {
+    // A map over recovered syntax would be invented structure.
+    const files = [_]corpus.TarFile{
+        .{ .path = "std/std.zig", .data = "pub const broken( {" },
+    };
+    try std.testing.expectError(error.StdParseFailed, build(testing.allocator, &files));
+}
+
+test "allocation failures propagate instead of hiding behind nulls" {
+    const files = [_]corpus.TarFile{
+        .{ .path = "std/std.zig", .data = fixture_std_zig },
+    };
+    try std.testing.expectError(error.OutOfMemory, build(std.testing.failing_allocator, &files));
+}
+
+test "unresolved export aliases are recorded, not silent" {
+    // A missing import target, an unknown base identifier, and an alias
+    // cycle must surface as diagnostics; only the resolvable export stays.
+    const src =
+        \\pub const Missing = @import("no_such_file.zig");
+        \\pub const UnknownBase = nonexistent.Base;
+        \\pub const CycleA = CycleB;
+        \\pub const CycleB = CycleA;
+        \\pub const good = @import("array_list.zig");
+    ;
+    const files = [_]corpus.TarFile{
+        .{ .path = "std/std.zig", .data = src },
+        .{ .path = "std/array_list.zig", .data = "pub const x = 1;\n" },
+    };
+    const map = try build(testing.allocator, &files);
+    defer map.deinit();
+    try std.testing.expectEqual(@as(usize, 4), map.unresolved.len);
+    try std.testing.expectEqual(@as(usize, 1), map.entries.len);
+    try std.testing.expectEqualStrings("std.good", map.entries[0].alias);
+    try std.testing.expect(map.resolve("std.Missing") == null);
+}
+
+test "collision helper: one finding per alias group, not per permutation" {
+    // Three aliases sharing one target form a single group: one finding that
+    // names every conflicting alias, not three pairwise permutations.
+    const rows = [_]EntryRow{
+        .{ .exp = .{ .alias = "std.Aaa", .source_file = "std/f.zig", .source_path = "std.f.Shared" }, .line = 1, .column = 1 },
+        .{ .exp = .{ .alias = "std.Bbb", .source_file = "std/f.zig", .source_path = "std.f.Shared" }, .line = 2, .column = 1 },
+        .{ .exp = .{ .alias = "std.Ccc", .source_file = "std/f.zig", .source_path = "std.f.Shared" }, .line = 3, .column = 1 },
+        .{ .exp = .{ .alias = "std.Unique", .source_file = "std/f.zig", .source_path = "std.f.Unique" }, .line = 4, .column = 1 },
+    };
+    const diags = try recordTargetGroups(testing.allocator, &rows);
+    defer {
+        for (diags) |d| testing.allocator.free(d.message);
+        testing.allocator.free(diags);
+    }
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expect(std.mem.indexOf(u8, diags[0].message, "std.Aaa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diags[0].message, "std.Bbb") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diags[0].message, "std.Ccc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diags[0].message, "kept 'std.Aaa'") != null);
+}
+
+test "collision helper: duplicate aliases collapse to the deterministic winner" {
+    const rows = [_]EntryRow{
+        .{ .exp = .{ .alias = "std.X", .source_file = "std/f.zig", .source_path = "std.b.Target" }, .line = 1, .column = 1 },
+        .{ .exp = .{ .alias = "std.X", .source_file = "std/f.zig", .source_path = "std.a.Target" }, .line = 2, .column = 1 },
+    };
+    var list: std.ArrayList(EntryRow) = .empty;
+    defer list.deinit(testing.allocator);
+    for (rows) |row| try list.append(testing.allocator, row);
+    const diags = try collapseDuplicateAliases(testing.allocator, &list);
+    defer {
+        for (diags) |d| testing.allocator.free(d.message);
+        testing.allocator.free(diags);
+    }
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    // The duplicate aliases tie on rank, so the lexicographic path wins.
+    try std.testing.expectEqualStrings("std.a.Target", list.items[0].exp.source_path);
+}
+
 test "corpus-wide: known std aliases resolve to real source files" {
     var c = try corpus.load("vendor/zig-0.17.1", testing.allocator);
     defer c.deinit();
@@ -686,7 +900,7 @@ test "corpus-wide: known std aliases resolve to real source files" {
         testing.allocator.free(files);
     }
 
-    var map = try build(testing.allocator, files);
+    const map = try build(testing.allocator, files);
     defer map.deinit();
 
     const array_list = map.resolve("std.ArrayList").?;
@@ -718,7 +932,7 @@ test "corpus-wide: every entry points at a corpus file with a std module path" {
         testing.allocator.free(files);
     }
 
-    var map = try build(testing.allocator, files);
+    const map = try build(testing.allocator, files);
     defer map.deinit();
 
     for (map.entries) |entry| {
@@ -736,4 +950,9 @@ test "corpus-wide: every entry points at a corpus file with a std module path" {
         }
         try std.testing.expect(found);
     }
+
+    // Every top-level public declaration of the real std.zig is exported,
+    // and nothing was silently skipped as unresolvable.
+    try std.testing.expectEqual(@as(usize, 92), map.entries.len);
+    try std.testing.expectEqual(@as(usize, 0), map.unresolved.len);
 }
