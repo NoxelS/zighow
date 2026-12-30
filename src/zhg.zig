@@ -1685,7 +1685,7 @@ test "zhg json report includes stats, diagnostics, and hashes" {
     defer f.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try report.writeJsonReport(&out.writer, &f.artifact());
+    try report.writeJsonReport(&out.writer, &f.artifact(), &.{});
 
     const Report = struct {
         format: []const u8,

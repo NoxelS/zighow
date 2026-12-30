@@ -1,8 +1,8 @@
 //! JSON report and JSONL export for the zighow knowledge graph.
 //!
 //! `writeJsonReport` writes one compact JSON object with the build counts,
-//! assembly stats, the non-fatal graph diagnostics, and the corpus manifest
-//! hashes — the companion of the `.zhg` artifact. `writeJsonl` writes one
+//! assembly stats, the extractor's diagnostics, the non-fatal graph issues,
+//! and the corpus manifest hashes — the companion of the `.zhg` artifact. `writeJsonl` writes one
 //! JSON object per line for human inspection and downstream tooling: nodes
 //! first in insertion order, then edges in the canonical
 //! `(src, kind, dst, evidence)` order. Both write through a `std.Io.Writer`
@@ -12,8 +12,25 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const zhg = @import("zhg.zig");
 
-/// Writes the JSON companion report for `artifact`.
-pub fn writeJsonReport(writer: *std.Io.Writer, artifact: *const zhg.Artifact) !void {
+/// One assembly diagnostic in report shape: the extractor's observation
+/// plus its corpus location when it has one. Defined here, rather than
+/// imported from `stdlib.zig`, so this module stays independent of the
+/// extraction stack (`zhg.zig` reaches it).
+pub const AssemblyDiagnostic = struct {
+    message: []const u8,
+    path: ?[]const u8 = null,
+    line: ?usize = null,
+};
+
+/// Writes the JSON companion report for `artifact`. `assembly_diagnostics`
+/// carries the extractor's non-fatal observations (excluded files and the
+/// like); graph issues stay in their own `diagnostics` field, so the two
+/// channels never merge.
+pub fn writeJsonReport(
+    writer: *std.Io.Writer,
+    artifact: *const zhg.Artifact,
+    assembly_diagnostics: []const AssemblyDiagnostic,
+) !void {
     const manifest = artifact.manifest;
     const value = .{
         .format = "zighow-report",
@@ -33,8 +50,10 @@ pub fn writeJsonReport(writer: *std.Io.Writer, artifact: *const zhg.Artifact) !v
             .terms = artifact.index.terms.len,
             .productions = artifact.productions.len,
             .diagnostics = artifact.graph.issues.items.len,
+            .assembly_diagnostics = assembly_diagnostics.len,
         },
         .diagnostics = artifact.graph.issues.items,
+        .assembly_diagnostics = assembly_diagnostics,
         .manifest = .{
             .version = manifest.version,
             .files = manifest.files,

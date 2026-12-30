@@ -97,9 +97,17 @@ pub fn build(allocator: std.mem.Allocator, opts: BuildOptions) !BuildSummary {
     if (opts.json_report) {
         const path = try companionPath(allocator, opts.out_path, ".json");
         defer allocator.free(path);
+        // The report shape is independent of `stdlib.Diagnostic` so
+        // `report.zig` stays free of the extraction stack; the slices
+        // borrow from the assembly and outlive the write.
+        const diag_report = try allocator.alloc(report.AssemblyDiagnostic, assembly.diagnostics.len);
+        defer allocator.free(diag_report);
+        for (assembly.diagnostics, diag_report) |d, *row| {
+            row.* = .{ .message = d.message, .path = d.path, .line = d.line };
+        }
         var aw = std.Io.Writer.Allocating.init(allocator);
         defer aw.deinit();
-        try report.writeJsonReport(&aw.writer, &artifact);
+        try report.writeJsonReport(&aw.writer, &artifact, diag_report);
         try writeAtomic(path, aw.written());
         summary.report_bytes = aw.written().len;
     }

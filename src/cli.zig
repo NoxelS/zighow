@@ -16,9 +16,12 @@ pub const usage =
     \\Usage: zighow <command> [options]
     \\
     \\Commands:
-    \\  build    Build a ZHG1 knowledge graph from the vendored corpus
-    \\  inspect  Validate an artifact and print counts, diagnostics, top modules
-    \\  export   Write an artifact as JSON Lines
+    \\  build    [--corpus DIR] --out PATH [--json-report] [--jsonl] [--strict]
+    \\           Build a ZHG1 knowledge graph from the vendored corpus
+    \\  inspect  [--top N] ARTIFACT
+    \\           Validate an artifact and print counts, diagnostics, top modules
+    \\  export   [--out PATH] ARTIFACT
+    \\           Write an artifact as JSON Lines
     \\
     \\Build options:
     \\  --corpus DIR   Corpus directory (default: vendor/zig-0.17.1)
@@ -105,6 +108,31 @@ fn runWith(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 // build
 // ---------------------------------------------------------------------------
 
+/// A command reported a usage problem itself; the caller stops with
+/// `exit_usage` because the message was already printed. `WriteFailed`
+/// rides along because the message itself goes to stderr.
+const OptionError = error{ Usage, WriteFailed };
+
+/// Consumes `name value` after the caller confirmed `args[i]` is `name`.
+/// A value that looks like another option (`--...`) is rejected, so
+/// `--out --strict` can never smuggle a flag in as a path. On success the
+/// index is advanced past both words.
+fn optionValue(
+    args: []const []const u8,
+    i: *usize,
+    name: []const u8,
+    command: []const u8,
+    stderr: *std.Io.Writer,
+) OptionError![]const u8 {
+    if (i.* + 1 >= args.len or std.mem.startsWith(u8, args[i.* + 1], "--")) {
+        try stderr.print("zighow: {s}: {s} requires a value\n\n", .{ command, name });
+        try stderr.writeAll(usage);
+        return error.Usage;
+    }
+    i.* += 2;
+    return args[i.* - 1];
+}
+
 fn runBuild(
     allocator: std.mem.Allocator,
     args: []const []const u8,
@@ -118,19 +146,13 @@ fn runBuild(
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--corpus") or std.mem.eql(u8, arg, "--out")) {
-            if (i + 1 >= args.len) {
-                try stderr.print("zighow: build: {s} requires a value\n\n", .{arg});
-                try stderr.writeAll(usage);
-                return exit_usage;
-            }
-            const value = args[i + 1];
+            const value = optionValue(args, &i, arg, "build", stderr) catch return exit_usage;
             if (std.mem.eql(u8, arg, "--corpus")) {
                 opts.corpus_dir = value;
             } else {
                 opts.out_path = value;
                 have_out = true;
             }
-            i += 2;
         } else if (std.mem.eql(u8, arg, "--json-report")) {
             opts.json_report = true;
             i += 1;
@@ -200,16 +222,11 @@ fn runInspect(
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--top")) {
-            if (i + 1 >= args.len) {
-                try stderr.writeAll("zighow: inspect: --top requires a value\n\n");
-                try stderr.writeAll(usage);
-                return exit_usage;
-            }
-            top = std.fmt.parseInt(usize, args[i + 1], 10) catch {
-                try stderr.print("zighow: inspect: --top expects a number, got '{s}'\n", .{args[i + 1]});
+            const value = optionValue(args, &i, arg, "inspect", stderr) catch return exit_usage;
+            top = std.fmt.parseInt(usize, value, 10) catch {
+                try stderr.print("zighow: inspect: --top expects a number, got '{s}'\n", .{value});
                 return exit_usage;
             };
-            i += 2;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             try stderr.print("zighow: inspect: unknown option '{s}'\n\n", .{arg});
             try stderr.writeAll(usage);
@@ -268,13 +285,66 @@ fn runInspect(
     });
     try stdout.print("dangling edges: {d}\n", .{g.danglingEdgeCount()});
 
-    try stdout.print("diagnostics: {d}\n", .{g.issues.items.len});
+    // Graph issues travel with the artifact; the extractor's build
+    // diagnostics only live in the JSON companion report, so inspect
+    // reads that beside the artifact when it is present.
+    try stdout.print("graph issues: {d}\n", .{g.issues.items.len});
     for (g.issues.items) |issue| {
         try stdout.print("  [{s}] {s}\n", .{ issue.node_id, issue.message });
     }
+    try printBuildDiagnostics(allocator, io, stdout, artifact_path);
 
     try printTopModules(allocator, stdout, g, top);
     return exit_success;
+}
+
+const CompanionReport = struct {
+    counts: struct { assembly_diagnostics: u64 },
+    assembly_diagnostics: []struct {
+        message: []const u8,
+        path: ?[]const u8,
+        line: ?u64,
+    },
+};
+
+/// Prints the build diagnostics from the companion `.json` of `artifact_path`
+/// when that report exists; a missing report simply means the build ran
+/// without `--json-report`, which is not an error.
+fn printBuildDiagnostics(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    artifact_path: []const u8,
+) !void {
+    const report_path = try pipeline.companionPath(allocator, artifact_path, ".json");
+    defer allocator.free(report_path);
+    std.Io.Dir.cwd().access(io, report_path, .{ .read = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+
+    const report_bytes = try std.Io.Dir.cwd().readFileAlloc(io, report_path, allocator, .unlimited);
+    defer allocator.free(report_bytes);
+    var parsed = try std.json.parseFromSlice(
+        CompanionReport,
+        allocator,
+        report_bytes,
+        .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+
+    try stdout.print("build diagnostics: {d}\n", .{parsed.value.counts.assembly_diagnostics});
+    for (parsed.value.assembly_diagnostics) |diag| {
+        if (diag.path) |path| {
+            if (diag.line) |line| {
+                try stdout.print("  {s}  ({s}:{d})\n", .{ diag.message, path, line });
+            } else {
+                try stdout.print("  {s}  ({s})\n", .{ diag.message, path });
+            }
+        } else {
+            try stdout.print("  {s}\n", .{diag.message});
+        }
+    }
 }
 
 const ModuleCount = struct { id: []const u8, count: usize };
@@ -329,13 +399,8 @@ fn runExport(
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--out")) {
-            if (i + 1 >= args.len) {
-                try stderr.writeAll("zighow: export: --out requires a value\n\n");
-                try stderr.writeAll(usage);
-                return exit_usage;
-            }
-            out_path = args[i + 1];
-            i += 2;
+            const value = optionValue(args, &i, arg, "export", stderr) catch return exit_usage;
+            out_path = value;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             try stderr.print("zighow: export: unknown option '{s}'\n\n", .{arg});
             try stderr.writeAll(usage);
@@ -775,4 +840,88 @@ test "cli end-to-end build from the pinned corpus" {
     defer decoded.deinit();
     try testing.expectEqual(@as(usize, 0), decoded.graph.danglingEdgeCount());
     try testing.expect(decoded.stats.unresolved < decoded.stats.declarations);
+}
+
+test "cli build records assembly diagnostics in the JSON report" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A langref without a grammar block produces a known assembly
+    // diagnostic; the report must carry it, not just stdout.
+    const corpus_dir = try writeCorpusFixture(tmp, false);
+    defer testing.allocator.free(corpus_dir);
+    const out_path = try std.fs.path.join(testing.allocator, &.{ corpus_dir, "knowledge.zhg" });
+    defer testing.allocator.free(out_path);
+    const report_path = try std.fs.path.join(testing.allocator, &.{ corpus_dir, "knowledge.json" });
+    defer testing.allocator.free(report_path);
+
+    const result = try runCli(&.{ "build", "--corpus", corpus_dir, "--out", out_path, "--json-report" });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 0), result.code);
+
+    const Report = struct {
+        counts: struct {
+            diagnostics: u64,
+            assembly_diagnostics: u64,
+        },
+        assembly_diagnostics: []struct {
+            message: []const u8,
+            path: ?[]const u8,
+            line: ?u64,
+        },
+    };
+    const report_bytes = try readFileOwned(report_path);
+    defer testing.allocator.free(report_bytes);
+    var parsed = try std.json.parseFromSlice(
+        Report,
+        testing.allocator,
+        report_bytes,
+        .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+
+    try testing.expect(parsed.value.counts.assembly_diagnostics > 0);
+    try testing.expectEqual(parsed.value.counts.assembly_diagnostics, parsed.value.assembly_diagnostics.len);
+    var found = false;
+    for (parsed.value.assembly_diagnostics) |diag| {
+        if (std.mem.indexOf(u8, diag.message, "no grammar block") != null) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "cli build does not consume a flag as an option value" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const corpus_dir = try writeCorpusFixture(tmp, true);
+    defer testing.allocator.free(corpus_dir);
+
+    // `--out --strict` must be a usage error, not an artifact named
+    // "--strict" (or a strict flag swallowed as the path).
+    const result = try runCli(&.{ "build", "--corpus", corpus_dir, "--out", "--strict" });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 2), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "requires a value") != null);
+
+    const corpus_result = try runCli(&.{ "build", "--corpus", "--json-report", "--out", "x.zhg" });
+    defer freeRunResult(corpus_result);
+    try testing.expectEqual(@as(u8, 2), corpus_result.code);
+}
+
+test "cli inspect labels graph issues separately from build diagnostics" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const corpus_dir = try writeCorpusFixture(tmp, false);
+    defer testing.allocator.free(corpus_dir);
+    const out_path = try std.fs.path.join(testing.allocator, &.{ corpus_dir, "knowledge.zhg" });
+    defer testing.allocator.free(out_path);
+
+    const built = try runCli(&.{ "build", "--corpus", corpus_dir, "--out", out_path, "--json-report" });
+    defer freeRunResult(built);
+    try testing.expectEqual(@as(u8, 0), built.code);
+
+    const result = try runCli(&.{ "inspect", out_path });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "graph issues:") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "build diagnostics:") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "no grammar block") != null);
 }
