@@ -8,6 +8,11 @@
 //! deliberately kept. Operators of two or more characters (`->`, `==`, `...`) are kept;
 //! lone punctuation is dropped.
 //!
+//! Numeric literals stay single tokens: radix prefixes (`0xFF`), digit separators
+//! (`1_000`), dots between digits (`0.17.1`), and float exponents (`1.5e-3`).
+//! Identifier tails are never swallowed: `123abc` splits into `123` + `abc`, and a
+//! digit run stops before a dot that is followed by a letter (`foo.1.bar`).
+//!
 //! Field mapping decisions (documented for later tasks):
 //! - `title`, `qualified_name`, `alias`, `summary`, and `body` map directly to
 //!   their fields.
@@ -23,18 +28,24 @@
 //! - `source_url`, `source_path`, `source_line`, and `provenance` are metadata
 //!   and are deliberately not indexed.
 //!
-//! Postings: one posting per `(node, term)`. `field_mask` is the OR of the bits
-//! of every field the term occurred in; `tf` is the total occurrence count
-//! across those fields. Field weights are not stored per posting — they shape
-//! the weighted document length (`doc_lengths` = sum over fields of
-//! `weight(field)` times that field's token count), which drives BM25 length
-//! normalization; the mask lets a later ranking phase boost terms found in
-//! high-weight fields.
+//! Postings: one posting per `(node, term, field)`. `field_mask` carries
+//! exactly that field's bit and `tf` counts the term's occurrences within
+//! that field only, so BM25F scoring can normalize per field and apply the
+//! field weights in the score. `field_lengths` stores the raw per-field token
+//! counts for exactly that purpose; `doc_lengths` keeps the weighted total
+//! (sum of `weight(field)` times each field's token count) and `avg_length`
+//! its mean.
 //!
-//! Determinism: nodes are indexed in id order; within a node, terms are sorted
-//! lexicographically; the final `terms` slice is sorted lexicographically and
-//! each term's postings are ordered by node id. Identical graphs always produce
-//! identical indexes.
+//! Term frequency is counted per exact token string: the exact-case token
+//! (`Widget`) and its lowercase subtoken (`widget`) are distinct terms and
+//! their tf never merges. This is intentional — exact-case search and
+//! lowercase search stay separable.
+//!
+//! Determinism: nodes are indexed in id order; within a node, records are
+//! emitted per field in wire order with terms sorted lexicographically; the
+//! final `terms` slice is sorted lexicographically and each term's postings
+//! are ordered by node id, with same-node postings following the Field wire
+//! order. Identical graphs always produce identical indexes.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -113,6 +124,15 @@ fn isLower(c: u8) bool {
 
 fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
+}
+
+fn isRadixDigit(c: u8, radix: u8) bool {
+    return switch (radix) {
+        16 => isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'),
+        2 => c == '0' or c == '1',
+        8 => c >= '0' and c <= '7',
+        else => false,
+    };
 }
 
 fn isAlphaNum(c: u8) bool {
@@ -307,8 +327,43 @@ pub fn tokenize(allocator: std.mem.Allocator, text: []const u8) ![]Token {
         }
         if (isDigit(c)) {
             var end = i + 1;
-            while (end < text.len and (isAlphaNum(text[end]) or text[end] == '.')) end += 1;
-            while (end > i and text[end - 1] == '.') end -= 1;
+            // Radix-prefixed literals (0x.., 0b.., 0o..) keep their digits.
+            const radix: u8 = if (end < text.len and text[end] == 'x')
+                16
+            else if (end < text.len and text[end] == 'b')
+                2
+            else if (end < text.len and text[end] == 'o')
+                8
+            else
+                0;
+            if (radix != 0 and end + 1 < text.len and isRadixDigit(text[end + 1], radix)) {
+                end += 2;
+                while (end < text.len and isRadixDigit(text[end], radix)) end += 1;
+            } else {
+                // Decimal run: digits, digit separators, dots only between
+                // digits, and a trailing float exponent — so `123abc` splits
+                // into `123` + `abc` and `1.bar` never swallows the letters.
+                while (end < text.len) {
+                    const d = text[end];
+                    if (isDigit(d)) {
+                        end += 1;
+                        continue;
+                    }
+                    if ((d == '.' or d == '_') and end + 1 < text.len and isDigit(text[end + 1])) {
+                        end += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if (end < text.len and (text[end] == 'e' or text[end] == 'E')) {
+                    var e = end + 1;
+                    if (e < text.len and (text[e] == '+' or text[e] == '-')) e += 1;
+                    if (e < text.len and isDigit(text[e])) {
+                        while (e < text.len and isDigit(text[e])) e += 1;
+                        end = e;
+                    }
+                }
+            }
             const owned = try allocator.dupe(u8, text[i..end]);
             tokens.append(allocator, .{ .text = owned, .start = i, .end = end }) catch |err| {
                 allocator.free(owned);
@@ -341,16 +396,21 @@ pub fn deinitTokens(allocator: std.mem.Allocator, tokens: []Token) void {
     allocator.free(tokens);
 }
 
-/// One aggregated occurrence of a term in one node; `text` is owned.
+/// Raw per-field token counts for one node, indexed by the `Field` wire
+/// position (`@intFromEnum`). Unweighted, so BM25F scoring can normalize each
+/// field with its own length and apply the field weight in the score.
+pub const FieldLengths = [6]f32;
+
+/// One aggregated occurrence of a term in one field of one node; `text` is
+/// owned.
 const Agg = struct {
     text: []const u8,
-    mask: u8,
     tf: u32,
 };
 
-/// One term occurrence record destined for the postings lists. `term_id`
-/// indexes the build-local unique-term table; the index itself owns the term
-/// strings.
+/// One term occurrence record destined for the postings lists: one per
+/// `(node, term, field)`, with a single-bit `field_mask`. `term_id` indexes
+/// the build-local unique-term table; the index itself owns the term strings.
 const Record = struct {
     term_id: u32,
     node: u32,
@@ -373,11 +433,15 @@ pub const Posting = struct {
 };
 
 /// The BM25-ready index. `terms` is sorted lexicographically; each term's
-/// postings are sorted by node id. The caller owns the `Index` and must free
-/// it with `deinit`, passing the same allocator used for `build`.
+/// postings are sorted by node id (same-node postings follow the Field wire
+/// order). `doc_lengths` is the weighted total document length and
+/// `field_lengths` the raw per-field token counts behind it. The caller owns
+/// the `Index` and must free it with `deinit`, passing the same allocator
+/// used for `build`.
 pub const Index = struct {
     terms: []TermPostings,
     doc_lengths: []f32,
+    field_lengths: []FieldLengths,
     doc_count: u32,
     avg_length: f32,
 
@@ -388,6 +452,7 @@ pub const Index = struct {
         }
         allocator.free(self.terms);
         allocator.free(self.doc_lengths);
+        allocator.free(self.field_lengths);
     }
 };
 
@@ -399,39 +464,39 @@ fn termLessThan(term_texts: []const []const u8, a: u32, b: u32) bool {
     return std.mem.order(u8, term_texts[a], term_texts[b]) == .lt;
 }
 
-/// Indexes one field's text and returns its weighted length contribution:
-/// `weight(field)` times the token count.
-fn fieldContribution(
+/// Field iteration order for deterministic record emission (wire order).
+const field_order = [_]Field{ .title, .qualified_name, .alias, .summary, .body, .code };
+
+/// Indexes one field's text into its own per-field aggregation buckets.
+fn indexNodeField(
     allocator: std.mem.Allocator,
-    node_aggs: *std.ArrayList(Agg),
-    node_map: *std.StringHashMap(u32),
+    field_aggs: *[6]std.ArrayList(Agg),
+    field_maps: *[6]std.StringHashMap(u32),
+    field_counts: *[6]usize,
     text: []const u8,
     field: Field,
-) !f32 {
-    const count = try indexField(allocator, node_aggs, node_map, text, field);
-    return @as(f32, @floatFromInt(count)) * weight(field);
+) !void {
+    const f = @backingInt(field);
+    field_counts[f] += try indexField(allocator, &field_aggs[f], &field_maps[f], text);
 }
 
-/// Tokenizes the text of one field, aggregates per-term counts into
-/// `node_aggs`/`node_map`, and returns the number of tokens seen.
+/// Tokenizes one field's text, aggregates per-term counts into
+/// `aggs`/`map`, and returns the number of tokens seen.
 fn indexField(
     allocator: std.mem.Allocator,
-    node_aggs: *std.ArrayList(Agg),
-    node_map: *std.StringHashMap(u32),
+    aggs: *std.ArrayList(Agg),
+    map: *std.StringHashMap(u32),
     text: []const u8,
-    field: Field,
 ) !usize {
     const tokens = try tokenize(allocator, text);
     defer deinitTokens(allocator, tokens);
-    const bit = fieldBit(field);
     for (tokens) |t| {
-        if (node_map.get(t.text)) |pos| {
-            node_aggs.items[pos].tf += 1;
-            node_aggs.items[pos].mask |= bit;
+        if (map.get(t.text)) |pos| {
+            aggs.items[pos].tf += 1;
         } else {
             const owned = try allocator.dupe(u8, t.text);
-            try node_aggs.append(allocator, .{ .text = owned, .mask = bit, .tf = 1 });
-            try node_map.put(owned, @intCast(node_aggs.items.len - 1));
+            try aggs.append(allocator, .{ .text = owned, .tf = 1 });
+            try map.put(owned, @intCast(aggs.items.len - 1));
         }
     }
     return tokens.len;
@@ -445,6 +510,8 @@ pub fn build(allocator: std.mem.Allocator, g: *const graph.Graph) !Index {
     errdefer records.deinit(allocator);
     const doc_lengths = try allocator.alloc(f32, g.nodes.items.len);
     errdefer allocator.free(doc_lengths);
+    const field_lengths = try allocator.alloc(FieldLengths, g.nodes.items.len);
+    errdefer allocator.free(field_lengths);
 
     var term_texts: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -456,59 +523,79 @@ pub fn build(allocator: std.mem.Allocator, g: *const graph.Graph) !Index {
 
     var total_length: f64 = 0;
     for (g.nodes.items, 0..) |node, idx| {
-        var node_aggs: std.ArrayList(Agg) = .empty;
+        // One aggregation bucket per field keeps per-field tf recoverable.
+        var field_aggs: [6]std.ArrayList(Agg) = .{
+            .empty, .empty, .empty, .empty, .empty, .empty,
+        };
         errdefer {
-            for (node_aggs.items) |agg| allocator.free(agg.text);
-            node_aggs.deinit(allocator);
+            for (&field_aggs) |*list| {
+                for (list.items) |agg| allocator.free(agg.text);
+                list.deinit(allocator);
+            }
         }
-        var node_map = std.StringHashMap(u32).init(allocator);
-        defer node_map.deinit();
+        var field_maps: [6]std.StringHashMap(u32) = undefined;
+        for (&field_maps) |*map| map.* = std.StringHashMap(u32).init(allocator);
+        defer {
+            for (&field_maps) |*map| map.deinit();
+        }
+        var field_counts = [_]usize{ 0, 0, 0, 0, 0, 0 };
 
-        var length: f32 = 0;
-        length += try fieldContribution(allocator, &node_aggs, &node_map, node.title, .title);
+        try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, node.title, .title);
         const qname = node.qualified_name orelse node.id;
-        length += try fieldContribution(allocator, &node_aggs, &node_map, qname, .qualified_name);
+        try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, qname, .qualified_name);
         for (node.aliases) |alias| {
-            length += try fieldContribution(allocator, &node_aggs, &node_map, alias, .alias);
+            try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, alias, .alias);
         }
         if (node.summary) |summary| {
-            length += try fieldContribution(allocator, &node_aggs, &node_map, summary, .summary);
+            try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, summary, .summary);
         }
         if (node.body) |body| {
             const body_field: Field = if (node.kind == .example) .code else .body;
-            length += try fieldContribution(allocator, &node_aggs, &node_map, body, body_field);
+            try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, body, body_field);
         }
         if (node.signature_text) |signature| {
-            length += try fieldContribution(allocator, &node_aggs, &node_map, signature, .code);
+            try indexNodeField(allocator, &field_aggs, &field_maps, &field_counts, signature, .code);
         }
+
+        var lens: FieldLengths = .{ 0, 0, 0, 0, 0, 0 };
+        for (field_counts, 0..) |count, f| lens[f] = @floatFromInt(count);
+        field_lengths[idx] = lens;
+        var length: f32 = 0;
+        for (lens, 0..) |len, f| length += len * weight(field_order[f]);
         doc_lengths[idx] = length;
         total_length += length;
 
-        // Append this node's terms in lexicographic order so postings end up
-        // node-sorted within every term.
-        std.mem.sort(Agg, node_aggs.items, {}, aggLessThan);
-        for (node_aggs.items) |agg| {
-            var term_id: u32 = undefined;
-            if (term_ids.get(agg.text)) |existing| {
-                term_id = existing;
-            } else {
-                const owned_term = try allocator.dupe(u8, agg.text);
-                term_texts.append(allocator, owned_term) catch |err| {
-                    allocator.free(owned_term);
-                    return err;
-                };
-                term_id = @intCast(term_texts.items.len - 1);
-                term_ids.put(owned_term, term_id) catch return error.OutOfMemory;
+        // Emit this node's records per field in wire order, terms sorted
+        // lexicographically, so a term's postings come out node-sorted and
+        // same-node postings follow a deterministic field order.
+        for (field_order, 0..) |field, f| {
+            const aggs = &field_aggs[f];
+            std.mem.sort(Agg, aggs.items, {}, aggLessThan);
+            for (aggs.items) |agg| {
+                var term_id: u32 = undefined;
+                if (term_ids.get(agg.text)) |existing| {
+                    term_id = existing;
+                } else {
+                    const owned_term = try allocator.dupe(u8, agg.text);
+                    term_texts.append(allocator, owned_term) catch |err| {
+                        allocator.free(owned_term);
+                        return err;
+                    };
+                    term_id = @intCast(term_texts.items.len - 1);
+                    term_ids.put(owned_term, term_id) catch return error.OutOfMemory;
+                }
+                records.append(allocator, .{
+                    .term_id = term_id,
+                    .node = @intCast(idx),
+                    .field_mask = fieldBit(field),
+                    .tf = agg.tf,
+                }) catch return error.OutOfMemory;
             }
-            records.append(allocator, .{
-                .term_id = term_id,
-                .node = @intCast(idx),
-                .field_mask = agg.mask,
-                .tf = agg.tf,
-            }) catch return error.OutOfMemory;
         }
-        for (node_aggs.items) |agg| allocator.free(agg.text);
-        node_aggs.deinit(allocator);
+        for (&field_aggs) |*list| {
+            for (list.items) |agg| allocator.free(agg.text);
+            list.deinit(allocator);
+        }
     }
 
     // Sort unique terms lexicographically and map first-seen ids to positions.
@@ -574,6 +661,7 @@ pub fn build(allocator: std.mem.Allocator, g: *const graph.Graph) !Index {
     return .{
         .terms = terms,
         .doc_lengths = doc_lengths,
+        .field_lengths = field_lengths,
         .doc_count = @intCast(g.nodes.items.len),
         .avg_length = avg_length,
     };
@@ -718,18 +806,44 @@ test "does not swallow a trailing dot into the token" {
 }
 
 test "keeps numeric literals as single tokens" {
-    const terms = try tokenize(std.testing.allocator, "0.17.1 0xFF 42");
+    const terms = try tokenize(std.testing.allocator, "0.17.1 0xFF 42 1_000 1.5e-3");
     defer freeTokens(std.testing.allocator, terms);
     try std.testing.expect(termsContain(terms, "0.17.1"));
     try std.testing.expect(termsContain(terms, "0xFF"));
     try std.testing.expect(termsContain(terms, "42"));
+    try std.testing.expect(termsContain(terms, "1_000"));
+    try std.testing.expect(termsContain(terms, "1.5e-3"));
 }
 
-fn findPosting(tp: TermPostings, node: u32) ?Posting {
+test "does not swallow identifier tails into numeric tokens" {
+    // `123abc` must split into the number and the word, and a digit run must
+    // not swallow dots that are followed by letters (`foo.1.bar`).
+    const terms = try tokenize(std.testing.allocator, "123abc foo.1.bar");
+    defer freeTokens(std.testing.allocator, terms);
+    try std.testing.expect(termsContain(terms, "123"));
+    try std.testing.expect(termsContain(terms, "abc"));
+    try std.testing.expect(termsContain(terms, "foo"));
+    try std.testing.expect(termsContain(terms, "1"));
+    try std.testing.expect(termsContain(terms, "bar"));
+    try std.testing.expect(!termsContain(terms, "123abc"));
+    try std.testing.expect(!termsContain(terms, "1.bar"));
+}
+
+fn findPosting(tp: TermPostings, node: u32, field_mask: u8) ?Posting {
     for (tp.postings) |p| {
-        if (p.node == node) return p;
+        if (p.node == node and p.field_mask == field_mask) return p;
     }
     return null;
+}
+
+fn postingsEqual(postings: []const Posting, expected: []const Posting) !bool {
+    if (postings.len != expected.len) return false;
+    for (postings, expected) |actual, want| {
+        if (actual.node != want.node or
+            actual.field_mask != want.field_mask or
+            actual.tf != want.tf) return false;
+    }
+    return true;
 }
 
 fn termsContainIn(index_terms: []const TermPostings, needle: []const u8) ?TermPostings {
@@ -745,23 +859,35 @@ test "build indexes fixture graph with weighted doc lengths" {
     var idx = try build(std.testing.allocator, &g);
     defer idx.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 3), idx.doc_count);
-    // Hand-computed weighted lengths (field weights: title 3.0, qualified_name
-    // 2.5, alias 2.0, summary 1.5, body 1.0, code 1.2):
+    // Hand-computed per-field token counts, indexed by Field position
+    // (title, qualified_name, alias, summary, body, code):
     // node 0 "pkg.Widget": title "Widget" = 2 tokens, qualified_name
     //   "pkg.Widget" = 3, alias "other.Widget" = 3, summary = 2, signature
-    //   (code) = 3  => 3.0*2 + 2.5*3 + 2.0*3 + 1.5*2 + 1.2*3 = 26.1
+    //   (code) = 3.
     // node 1 example: title "example" = 1, id fallback qname
-    //   "example:pkg.Widget.make:1" = 6, body (code) = 14
-    //   => 3.0*1 + 2.5*6 + 1.2*14 = 34.8
+    //   "example:pkg.Widget.make:1" = 6, body (code) = 14.
     // node 2 "lang:C": title "C" = 2, id fallback qname "lang:C" = 3,
-    //   body = 4  => 3.0*2 + 2.5*3 + 1.0*4 = 17.5
+    //   body = 4.
+    const want_field_lengths = [_]FieldLengths{
+        .{ 2, 3, 3, 2, 0, 3 },
+        .{ 1, 6, 0, 0, 0, 14 },
+        .{ 2, 3, 0, 0, 4, 0 },
+    };
+    for (idx.field_lengths, want_field_lengths) |got, want| {
+        for (got, want) |g_len, w_len| try std.testing.expectEqual(w_len, g_len);
+    }
+    // Weighted totals (field weights: title 3.0, qualified_name 2.5, alias
+    // 2.0, summary 1.5, body 1.0, code 1.2):
+    // node 0: 3.0*2 + 2.5*3 + 2.0*3 + 1.5*2 + 1.2*3 = 26.1
+    // node 1: 3.0*1 + 2.5*6 + 1.2*14 = 34.8
+    // node 2: 3.0*2 + 2.5*3 + 1.0*4 = 17.5
     try std.testing.expectApproxEqAbs(@as(f32, 26.1), idx.doc_lengths[0], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 34.8), idx.doc_lengths[1], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 17.5), idx.doc_lengths[2], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, (26.1 + 34.8 + 17.5) / 3.0), idx.avg_length, 0.001);
 }
 
-test "build sorts terms lexicographically and postings by node" {
+test "build sorts terms lexicographically and postings by node then field" {
     var g = try fixtureGraph(std.testing.allocator);
     defer g.deinit();
     var idx = try build(std.testing.allocator, &g);
@@ -771,32 +897,70 @@ test "build sorts terms lexicographically and postings by node" {
     }
     for (idx.terms) |tp| {
         for (tp.postings[1..], tp.postings[0 .. tp.postings.len - 1]) |next, prev| {
-            try std.testing.expect(prev.node < next.node);
+            try std.testing.expect(prev.node <= next.node);
+            if (prev.node == next.node) {
+                // Same node: postings follow the Field wire order.
+                try std.testing.expect(prev.field_mask < next.field_mask);
+            }
         }
     }
 }
 
-test "build aggregates field_mask and tf across fields" {
+test "build emits one posting per node-term-field" {
     var g = try fixtureGraph(std.testing.allocator);
     defer g.deinit();
     var idx = try build(std.testing.allocator, &g);
     defer idx.deinit(std.testing.allocator);
     // "widget" appears in node 0's title, qualified_name, alias, and summary,
-    // and in node 1's id-fallback qualified name.
+    // and in node 1's id-fallback qualified name: five postings, one bit each.
     const widget = termsContainIn(idx.terms, "widget").?;
-    const p0 = findPosting(widget, 0).?;
-    try std.testing.expectEqual(@as(u8, 1 | 2 | 4 | 8), p0.field_mask);
-    try std.testing.expectEqual(@as(u32, 4), p0.tf);
-    const p1 = findPosting(widget, 1).?;
-    try std.testing.expectEqual(@as(u8, 2), p1.field_mask);
-    try std.testing.expectEqual(@as(u32, 1), p1.tf);
+    try std.testing.expect(try postingsEqual(widget.postings, &[5]Posting{
+        .{ .node = 0, .field_mask = 1, .tf = 1 }, // title
+        .{ .node = 0, .field_mask = 2, .tf = 1 }, // qualified_name
+        .{ .node = 0, .field_mask = 4, .tf = 1 }, // alias
+        .{ .node = 0, .field_mask = 8, .tf = 1 }, // summary
+        .{ .node = 1, .field_mask = 2, .tf = 1 }, // qualified_name (id fallback)
+    }));
     // "pkg" appears once per node in the qualified-name field only.
     const pkg = termsContainIn(idx.terms, "pkg").?;
-    try std.testing.expectEqual(@as(usize, 2), pkg.postings.len);
-    try std.testing.expectEqual(@as(u8, 2), pkg.postings[0].field_mask);
-    try std.testing.expectEqual(@as(u32, 1), pkg.postings[0].tf);
-    try std.testing.expectEqual(@as(u8, 2), pkg.postings[1].field_mask);
-    try std.testing.expectEqual(@as(u32, 1), pkg.postings[1].tf);
+    try std.testing.expect(try postingsEqual(pkg.postings, &[2]Posting{
+        .{ .node = 0, .field_mask = 2, .tf = 1 },
+        .{ .node = 1, .field_mask = 2, .tf = 1 },
+    }));
+}
+
+test "same term in two fields produces two distinct postings" {
+    var g = try fixtureGraph(std.testing.allocator);
+    defer g.deinit();
+    var idx = try build(std.testing.allocator, &g);
+    defer idx.deinit(std.testing.allocator);
+    // "example" is node 1's title and also occurs in its id-fallback
+    // qualified name: the same node yields two postings with different bits
+    // and separate per-field tf.
+    const example = termsContainIn(idx.terms, "example").?;
+    try std.testing.expect(try postingsEqual(example.postings, &[2]Posting{
+        .{ .node = 1, .field_mask = 1, .tf = 1 }, // title
+        .{ .node = 1, .field_mask = 2, .tf = 1 }, // qualified_name
+    }));
+}
+
+test "exact-case and lowercase tokens intentionally split tf" {
+    var g = try fixtureGraph(std.testing.allocator);
+    defer g.deinit();
+    var idx = try build(std.testing.allocator, &g);
+    defer idx.deinit(std.testing.allocator);
+    // Node 0's title "Widget" emits the exact-case token "Widget" and the
+    // lowercase subtoken "widget" as two distinct terms; tf never merges
+    // across case.
+    const exact = termsContainIn(idx.terms, "Widget").?;
+    try std.testing.expect(try postingsEqual(exact.postings, &[1]Posting{
+        .{ .node = 0, .field_mask = 1, .tf = 1 },
+    }));
+    const lowered = termsContainIn(idx.terms, "widget").?;
+    // Four fields of node 0 plus node 1's id-fallback qualified name.
+    try std.testing.expectEqual(@as(usize, 5), lowered.postings.len);
+    const title_posting = findPosting(lowered, 0, 1).?;
+    try std.testing.expectEqual(@as(u32, 1), title_posting.tf);
 }
 
 test "example bodies are indexed under the code field" {
@@ -861,6 +1025,10 @@ test "build is deterministic across runs" {
     try std.testing.expectEqual(a.avg_length, b.avg_length);
     try std.testing.expectEqual(a.doc_lengths.len, b.doc_lengths.len);
     for (a.doc_lengths, b.doc_lengths) |x, y| try std.testing.expectEqual(x, y);
+    try std.testing.expectEqual(a.field_lengths.len, b.field_lengths.len);
+    for (a.field_lengths, b.field_lengths) |x, y| {
+        for (x, y) |x_len, y_len| try std.testing.expectEqual(x_len, y_len);
+    }
     try std.testing.expectEqual(a.terms.len, b.terms.len);
     for (a.terms, b.terms) |ta, tb| {
         try std.testing.expectEqualStrings(ta.term, tb.term);
@@ -880,6 +1048,7 @@ test "empty graph yields zero documents" {
     defer idx.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), idx.doc_count);
     try std.testing.expectEqual(@as(usize, 0), idx.doc_lengths.len);
+    try std.testing.expectEqual(@as(usize, 0), idx.field_lengths.len);
     try std.testing.expectEqual(@as(usize, 0), idx.terms.len);
     try std.testing.expectEqual(@as(f32, 0.0), idx.avg_length);
 }
