@@ -10,7 +10,9 @@
 //! - Node ids are unique (`error.DuplicateNode`) and non-empty
 //!   (`error.EmptyId`); titles are non-empty (`error.EmptyTitle`).
 //! - Aliases are unique across the whole graph, including within one node,
-//!   and may not equal the node's own id (`error.DuplicateAlias`).
+//!   and may not equal the node's own id (`error.DuplicateAlias`). The
+//!   shared namespace holds in both directions: a new canonical id may
+//!   not shadow an existing alias either (`error.DuplicateAlias`).
 //! - Edge endpoints reference existing nodes (`error.MissingTarget`).
 //! - No duplicate edges: same `(src, dst, kind, evidence)`; `weight` is an
 //!   attribute, not part of edge identity (`error.DuplicateEdge`).
@@ -171,6 +173,10 @@ pub const Graph = struct {
         if (node.id.len == 0) return error.EmptyId;
         if (node.title.len == 0) return error.EmptyTitle;
         if (self.id_index.contains(node.id)) return error.DuplicateNode;
+        // The shared id/alias namespace also holds in reverse: a new
+        // canonical id may not shadow an existing alias, or `byId` would
+        // resolve one string to two different nodes.
+        if (self.alias_index.contains(node.id)) return error.DuplicateAlias;
         for (node.aliases, 0..) |alias, i| {
             // Aliases share the id namespace: an alias may not equal the
             // node's own id, shadow any other node's canonical id, another
@@ -573,6 +579,30 @@ test "danglingEdgeCount is zero for a graph built through the public API" {
     _ = try g.addNode(.{ .id = "b", .kind = .symbol, .title = "B", .source_path = "b.zig" });
     try g.addEdge(0, 1, .contains, 1.0, "");
     try testing.expectEqual(@as(usize, 0), g.danglingEdgeCount());
+}
+
+test "node id that shadows an existing alias is rejected" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    const a = try g.addNode(.{
+        .id = "std.array_list.ArrayList",
+        .kind = .symbol,
+        .title = "ArrayList",
+        .source_path = "std/array_list.zig",
+        .aliases = &.{"std.ArrayList"},
+    });
+    // The alias direction already rejects an alias that shadows a node id;
+    // the same shared namespace must hold in reverse: a new canonical id
+    // may not shadow an existing alias.
+    try testing.expectError(
+        error.DuplicateAlias,
+        g.addNode(.{ .id = "std.ArrayList", .kind = .symbol, .title = "X", .source_path = "x.zig" }),
+    );
+    // Nothing was inserted and `byId` stays coherent: the alias still
+    // resolves to its own node.
+    try testing.expectEqual(@as(usize, 1), g.nodes.items.len);
+    try testing.expectEqual(a, g.byId("std.ArrayList").?);
+    try testing.expect(g.byId("std.array_list.ArrayList") != null);
 }
 
 test "sortedEdges orders by src, kind, dst, evidence" {

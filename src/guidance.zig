@@ -9,6 +9,11 @@
 //! `guidance_for` edge. Guidance node ids are `guidance:<heading-id>:<ordinal>`
 //! with a per-section ordinal; the edge targets the section node
 //! `lang:<heading-id>`.
+//!
+//! `source_line` is the section heading's line, not the sentence's: the
+//! language-reference bodies arrive whitespace-collapsed (Task 2), which
+//! erases the line boundaries inside a body, so sentence-level locations
+//! are not recoverable without re-walking the HTML.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -84,6 +89,9 @@ pub fn mint(g: *graph.Graph, language: *const langref.LanguageReference, found: 
             .title = item.sentence,
             .body = item.sentence,
             .source_path = "langref.html",
+            // The heading's line: bodies arrive whitespace-collapsed, so
+            // sentence-level line numbers are not recoverable (see module
+            // doc).
             .source_line = @intCast(section.source_line),
             .provenance = "docs",
         });

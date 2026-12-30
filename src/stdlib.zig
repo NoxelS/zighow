@@ -430,10 +430,17 @@ const RootNode = struct {
     node_idx: ?u32,
 };
 
-/// A doc example whose owner is resolved after every node exists.
+/// A doc example captured for a declaration whose node does not exist (a
+/// skipped std.zig member re-export). The code is owned; the example node
+/// and its edges are minted after every node exists, under the target's
+/// one per-owner ordinal sequence, so own and deferred examples of one
+/// owner can never collide. `source_file` and `target_path` borrow stable
+/// storage (the sorted file list and the export map).
 const PendingExample = struct {
-    example_idx: u32,
     target_path: []const u8,
+    source_file: []const u8,
+    code: []const u8,
+    line: usize,
 };
 
 /// Docs of a whole-file re-export declaration, absorbed into its module.
@@ -452,10 +459,9 @@ const StdlibCtx = struct {
     module_paths: *const std.ArrayList(?[]const u8),
     /// Tar member path → file index (borrowed keys).
     file_path_index: *const std.StringHashMap(usize),
-    /// Node id → next per-owner doc-example ordinal.
+    /// Node id → next per-owner doc-example ordinal; the one sequence
+    /// covering examples minted during the walk and pending ones alike.
     owner_ordinals: *std.AutoHashMap(u32, u32),
-    /// Target path → next ordinal for pending doc examples.
-    deferred_ordinals: *std.StringHashMap(u32),
     pending_examples: *std.ArrayList(PendingExample),
     diags: *std.ArrayList(Diagnostic),
 };
@@ -613,10 +619,11 @@ fn addStdlib(
     // std.zig member re-exports), with membership, aliases, and doc examples.
     var owner_ordinals = std.AutoHashMap(u32, u32).init(allocator);
     defer owner_ordinals.deinit();
-    var deferred_ordinals = std.StringHashMap(u32).init(allocator);
-    defer deferred_ordinals.deinit();
     var pending_examples = std.ArrayList(PendingExample).empty;
-    errdefer pending_examples.deinit(allocator);
+    errdefer {
+        for (pending_examples.items) |pe| allocator.free(pe.code);
+        pending_examples.deinit(allocator);
+    }
     var file_records = std.ArrayList(FileRecord).empty;
     errdefer {
         for (file_records.items) |*rec| rec.free(allocator);
@@ -631,7 +638,6 @@ fn addStdlib(
         .module_paths = &module_paths,
         .file_path_index = &file_path_index,
         .owner_ordinals = &owner_ordinals,
-        .deferred_ordinals = &deferred_ordinals,
         .pending_examples = &pending_examples,
         .diags = diags,
     };
@@ -705,7 +711,9 @@ fn addStdlib(
         }
     }
 
-    // Resolve pending doc-example edges now that every node exists.
+    // Mint pending doc-example nodes now that every node exists: the owner
+    // resolves through the graph, and the one per-owner ordinal sequence
+    // covers examples minted during the walk and these alike.
     for (pending_examples.items) |pe| {
         const dst = g.byId(pe.target_path) orelse {
             const message = try std.fmt.allocPrint(
@@ -717,8 +725,26 @@ fn addStdlib(
             try appendOwnedDiag(allocator, diags, message, null, null);
             continue;
         };
-        try g.addEdge(pe.example_idx, dst, .example_of, 1.0, "");
-        try g.addEdge(dst, pe.example_idx, .documents, 1.0, "");
+        const gop = try owner_ordinals.getOrPut(dst);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        const ordinal = gop.value_ptr.*;
+        gop.value_ptr.* += 1;
+        const ex_id = try std.fmt.allocPrint(
+            allocator,
+            "example:{s}:{d}",
+            .{ pe.target_path, ordinal },
+        );
+        defer allocator.free(ex_id);
+        const ex_idx = try g.addNode(.{
+            .id = ex_id,
+            .kind = .example,
+            .title = blockTitle(pe.code),
+            .body = pe.code,
+            .source_path = pe.source_file,
+            .source_line = @intCast(pe.line),
+        });
+        try g.addEdge(ex_idx, dst, .example_of, 1.0, "");
+        try g.addEdge(dst, ex_idx, .documents, 1.0, "");
     }
 
     // Reference pass: approximate edges for resolvable targets only.
@@ -737,6 +763,7 @@ fn addStdlib(
     scans.deinit(allocator);
     for (file_records.items) |*rec| rec.free(allocator);
     file_records.deinit(allocator);
+    for (pending_examples.items) |pe| allocator.free(pe.code);
     pending_examples.deinit(allocator);
     return result;
 }
@@ -1166,8 +1193,9 @@ fn addDocExamples(ctx: *StdlibCtx, fp: *FilePass, decl: zigscan_ast.Decl, owner_
 }
 
 /// Like `addDocExamples`, but for a declaration whose node does not exist
-/// (a skipped std.zig member re-export): the examples are owned by the
-/// alias target, resolved once every node exists.
+/// (a skipped std.zig member re-export): the example code is captured as
+/// owned, and the node plus edges are minted after every node exists under
+/// the target's one ordinal sequence.
 fn addPendingDocExamples(ctx: *StdlibCtx, fp: *FilePass, decl: zigscan_ast.Decl, target_path: []const u8) !void {
     const doc_lines = try docLinesAbove(ctx.allocator, fp.scan, fp.line_starts, decl.line);
     defer ctx.allocator.free(doc_lines);
@@ -1175,25 +1203,16 @@ fn addPendingDocExamples(ctx: *StdlibCtx, fp: *FilePass, decl: zigscan_ast.Decl,
     defer freeCodeBlocks(ctx.allocator, blocks);
     for (blocks) |block| {
         if (block.code.len == 0) continue;
-        const gop = try ctx.deferred_ordinals.getOrPut(target_path);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        const ordinal = gop.value_ptr.*;
-        gop.value_ptr.* += 1;
-        const ex_id = try std.fmt.allocPrint(
-            ctx.allocator,
-            "example:{s}:{d}",
-            .{ target_path, ordinal },
-        );
-        defer ctx.allocator.free(ex_id);
-        const ex_idx = try ctx.g.addNode(.{
-            .id = ex_id,
-            .kind = .example,
-            .title = blockTitle(block.code),
-            .body = block.code,
-            .source_path = fp.file.path,
-            .source_line = @intCast(block.line),
-        });
-        try ctx.pending_examples.append(ctx.allocator, .{ .example_idx = ex_idx, .target_path = target_path });
+        const code = try ctx.allocator.dupe(u8, block.code);
+        ctx.pending_examples.append(ctx.allocator, .{
+            .target_path = target_path,
+            .source_file = fp.file.path,
+            .code = code,
+            .line = block.line,
+        }) catch |err| {
+            ctx.allocator.free(code);
+            return err;
+        };
     }
 }
 
@@ -1684,6 +1703,10 @@ fn sha256Hex(data: []const u8) [std.crypto.hash.sha2.Sha256.digest_length * 2]u8
 /// `tmpDir`; the manifest hashes are computed from the same bytes, so the
 /// corpus verifies.
 fn writeMiniCorpus(tmp: testing.TmpDir) !void {
+    try writeMiniCorpusWith(tmp, mini_std_zig);
+}
+
+fn writeMiniCorpusWith(tmp: testing.TmpDir, std_zig: []const u8) !void {
     const io = testing.io;
     const langref_html = try miniLangref(testing.allocator);
     defer testing.allocator.free(langref_html);
@@ -1691,7 +1714,7 @@ fn writeMiniCorpus(tmp: testing.TmpDir) !void {
     var aw = std.Io.Writer.Allocating.init(testing.allocator);
     defer aw.deinit();
     var tar_writer = std.tar.Writer{ .underlying_writer = &aw.writer };
-    try tar_writer.writeFileBytes("std/std.zig", mini_std_zig, .{});
+    try tar_writer.writeFileBytes("std/std.zig", std_zig, .{});
     try tar_writer.writeFileBytes("std/foo.zig", mini_foo_zig, .{});
     const tar_bytes = try aw.toOwnedSlice();
     defer testing.allocator.free(tar_bytes);
@@ -1795,4 +1818,46 @@ test "mini corpus: re-exports absorb, aliases attach, references stay scoped" {
 
     // Declarations counted: 3 in std.zig, 4 in foo.zig.
     try testing.expectEqual(@as(usize, 7), a.stats.declarations);
+}
+
+/// A std.zig variant whose `Bar` member re-export carries its own fenced
+/// doc example, so the alias target (`std.foo.Bar`) receives both its own
+/// declaration's example and a deferred one.
+const mini_std_zig_deferred =
+    \\/// The root module.
+    \\pub const foo = @import("foo.zig");
+    \\pub const helper = @import("foo.zig").helper;
+    \\/// An alias for `Bar`.
+    \\///
+    \\/// ```zig
+    \\/// const z: usize = 1;
+    \\/// ```
+    \\pub const Bar = foo.Bar;
+    \\
+;
+
+test "mini corpus: deferred and own doc examples share one ordinal sequence" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeMiniCorpusWith(tmp, mini_std_zig_deferred);
+
+    const path = try fixturePath(tmp);
+    defer testing.allocator.free(path);
+    var c = try corpus.load(path, testing.allocator);
+    defer c.deinit();
+    var a = try assemble(testing.allocator, &c);
+    defer a.deinit();
+
+    try a.graph.validate();
+    // `std.foo.Bar` owns its own fenced example (ordinal 0) and the example
+    // deferred from the std.zig alias declaration; both mint from the one
+    // per-owner ordinal sequence, so the ids cannot collide.
+    const own = a.graph.byId("example:std.foo.Bar:0").?;
+    try testing.expectEqualStrings("const y = foo.helper();", a.graph.nodes.items[own].body.?);
+    const deferred = a.graph.byId("example:std.foo.Bar:1").?;
+    try testing.expectEqualStrings("const z: usize = 1;", a.graph.nodes.items[deferred].body.?);
+    // Both are owned by the canonical Bar node, exactly once each.
+    try testing.expect(findEdge(&a.graph, "example:std.foo.Bar:0", "std.foo.Bar", .example_of) != null);
+    try testing.expect(findEdge(&a.graph, "example:std.foo.Bar:1", "std.foo.Bar", .example_of) != null);
+    try testing.expectEqual(@as(usize, 0), a.graph.issues.items.len);
 }
