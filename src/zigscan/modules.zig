@@ -50,7 +50,7 @@ pub const ExportMap = struct {
     /// than passing silently.
     scratch_ooms: std.atomic.Value(u64),
 
-    pub fn deinit(self: *const ExportMap) void {
+    pub fn deinit(self: *ExportMap) void {
         for (self.entries) |entry| {
             self.allocator.free(entry.alias);
             self.allocator.free(entry.source_file);
@@ -61,11 +61,18 @@ pub const ExportMap = struct {
         self.allocator.free(self.collisions);
         for (self.unresolved) |diagnostic| self.allocator.free(diagnostic.message);
         self.allocator.free(self.unresolved);
-        // `deinit` consumes the map, and the scratch arena is the one field
-        // whose release needs a mutable receiver; the map is never const in
-        // practice, only bound to a const name.
-        @constCast(self.scratch).deinit();
+        self.scratch.deinit();
         self.allocator.destroy(self.scratch);
+        self.* = undefined;
+    }
+
+    /// Number of scratch allocations `resolve` has failed with OOM so far.
+    /// The `?Export` return type cannot carry an error, so consumption
+    /// requirement: graph callers that resolve alias paths should check this
+    /// is zero after resolving; a nonzero count means some extensions
+    /// returned null under memory pressure.
+    pub fn scratchOomCount(self: *const ExportMap) u64 {
+        return self.scratch_ooms.load(.monotonic);
     }
 
     /// Resolve an alias path. Exact matches win; otherwise the longest
@@ -477,8 +484,17 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
         }
         entries.deinit(allocator);
     }
+    // The owned string is allocated before the append; if the append itself
+    // fails, the string must come back (a `try list.append(a, try make())`
+    // would leak `make`'s result when `append` fails).
     for (rows.items) |row| {
-        try entries.append(allocator, try dupeExport(allocator, row));
+        const entry = try dupeExport(allocator, row);
+        errdefer {
+            allocator.free(entry.alias);
+            allocator.free(entry.source_file);
+            allocator.free(entry.source_path);
+        }
+        try entries.append(allocator, entry);
     }
     var collision_msgs: std.ArrayList(scanner.Diagnostic) = .empty;
     errdefer {
@@ -486,10 +502,14 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
         collision_msgs.deinit(allocator);
     }
     for (collisions) |collision| {
-        try collision_msgs.append(allocator, try dupeDiagnostic(allocator, collision));
+        const diagnostic = try dupeDiagnostic(allocator, collision);
+        errdefer allocator.free(diagnostic.message);
+        try collision_msgs.append(allocator, diagnostic);
     }
     for (group_findings) |finding| {
-        try collision_msgs.append(allocator, try dupeDiagnostic(allocator, finding));
+        const diagnostic = try dupeDiagnostic(allocator, finding);
+        errdefer allocator.free(diagnostic.message);
+        try collision_msgs.append(allocator, diagnostic);
     }
     var unresolved_msgs: std.ArrayList(scanner.Diagnostic) = .empty;
     errdefer {
@@ -497,11 +517,28 @@ pub fn build(allocator: std.mem.Allocator, files: []const corpus.TarFile) !Expor
         unresolved_msgs.deinit(allocator);
     }
     for (unresolved.items) |diagnostic| {
-        try unresolved_msgs.append(allocator, try dupeDiagnostic(allocator, diagnostic));
+        const owned = try dupeDiagnostic(allocator, diagnostic);
+        errdefer allocator.free(owned.message);
+        try unresolved_msgs.append(allocator, owned);
     }
 
+    // Each transfer takes ownership of a list; if a later transfer fails,
+    // the already-transferred slices must come back, so every transfer gets
+    // an errdefer of its own.
     const owned_entries = try entries.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_entries) |entry| {
+            allocator.free(entry.alias);
+            allocator.free(entry.source_file);
+            allocator.free(entry.source_path);
+        }
+        allocator.free(owned_entries);
+    }
     const owned_collisions = try collision_msgs.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_collisions) |collision| allocator.free(collision.message);
+        allocator.free(owned_collisions);
+    }
     const owned_unresolved = try unresolved_msgs.toOwnedSlice(allocator);
     // Release the parse tree and the intermediate arena before returning;
     // nothing can fail after this point.
@@ -532,6 +569,7 @@ fn recordUnresolved(
         "unresolved export alias 'std.{s}': the alias chain does not resolve statically",
         .{decl.name},
     );
+    errdefer alloc.free(message);
     try unresolved.append(alloc, .{
         .message = message,
         .line = decl.line,
@@ -564,12 +602,14 @@ fn collapseDuplicateAliases(
         const first_wins = std.mem.order(u8, first.exp.source_path, second.exp.source_path) != .gt;
         const kept = if (first_wins) first else second;
         const dropped = if (first_wins) second else first;
+        const message = try std.fmt.allocPrint(
+            alloc,
+            "export alias collision: alias '{s}' maps to both '{s}' and '{s}'; kept '{s}'",
+            .{ kept.exp.alias, kept.exp.source_path, dropped.exp.source_path, kept.exp.source_path },
+        );
+        errdefer alloc.free(message);
         try diagnostics.append(alloc, .{
-            .message = try std.fmt.allocPrint(
-                alloc,
-                "export alias collision: alias '{s}' maps to both '{s}' and '{s}'; kept '{s}'",
-                .{ kept.exp.alias, kept.exp.source_path, dropped.exp.source_path, kept.exp.source_path },
-            ),
+            .message = message,
             .line = dropped.line,
             .column = dropped.column,
         });
@@ -637,8 +677,10 @@ fn recordTargetGroups(
         try message.appendSlice(alloc, "'; kept '");
         try message.appendSlice(alloc, rows[winner].exp.alias);
         try message.appendSlice(alloc, "'");
+        const owned_message = try message.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_message);
         try diagnostics.append(alloc, .{
-            .message = try message.toOwnedSlice(alloc),
+            .message = owned_message,
             .line = rows[winner].line,
             .column = rows[winner].column,
         });
@@ -682,9 +724,10 @@ pub fn resolve(map: *const ExportMap, path: []const u8) ?Export {
     return map.resolve(path);
 }
 
-// Tests below. The two brief tests come first, verbatim; the rest pin the
-// alias, chain, collision, unresolved-channel, and module-path rules the
-// export map depends on.
+// Tests below. The two brief tests come first (verbatim except that `map` is
+// `var`, because `deinit` takes a mutable receiver); the rest pin the alias,
+// chain, collision, unresolved-channel, and module-path rules the export map
+// depends on.
 const testing = std.testing;
 
 const fixture_std_zig =
@@ -722,7 +765,7 @@ fn fixtureExportMap(allocator: std.mem.Allocator) !ExportMap {
 }
 
 test "ArrayList resolves to array_list" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ArrayList").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -730,13 +773,13 @@ test "ArrayList resolves to array_list" {
 }
 
 test "collisions are visible" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     try std.testing.expect(map.collisions.len > 0);
 }
 
 test "module re-export records file and module path" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.Io").?;
     try std.testing.expectEqualStrings("std/Io.zig", e.source_file);
@@ -744,7 +787,7 @@ test "module re-export records file and module path" {
 }
 
 test "import path with a subdirectory resolves through the file" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.File").?;
     try std.testing.expectEqualStrings("std/fs/File.zig", e.source_file);
@@ -752,7 +795,7 @@ test "import path with a subdirectory resolves through the file" {
 }
 
 test "alias chains resolve through private aliases" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ChainA").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -760,7 +803,7 @@ test "alias chains resolve through private aliases" {
 }
 
 test "alias to a std.zig declaration follows the target" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.ArrayListUnmanaged").?;
     try std.testing.expectEqualStrings("std/array_list.zig", e.source_file);
@@ -768,7 +811,7 @@ test "alias to a std.zig declaration follows the target" {
 }
 
 test "functions declared in std.zig resolve to std.zig" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const e = map.resolve("std.helper").?;
     try std.testing.expectEqualStrings("std/std.zig", e.source_file);
@@ -776,7 +819,7 @@ test "functions declared in std.zig resolve to std.zig" {
 }
 
 test "member paths extend module exports" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     const file = map.resolve("std.fs.File").?;
     try std.testing.expectEqualStrings("std/fs.zig", file.source_file);
@@ -788,16 +831,18 @@ test "member paths extend module exports" {
 }
 
 test "unknown paths resolve to null" {
-    const map = try fixtureExportMap(std.testing.allocator);
+    var map = try fixtureExportMap(std.testing.allocator);
     defer map.deinit();
     try std.testing.expect(map.resolve("std.Nope") == null);
     try std.testing.expect(map.resolve("array_list.ArrayList") == null);
+    // No resolve call hit a scratch OOM during this test.
+    try std.testing.expectEqual(@as(u64, 0), map.scratchOomCount());
 }
 
 test "entries are deterministic across builds" {
-    const first = try fixtureExportMap(std.testing.allocator);
+    var first = try fixtureExportMap(std.testing.allocator);
     defer first.deinit();
-    const second = try fixtureExportMap(std.testing.allocator);
+    var second = try fixtureExportMap(std.testing.allocator);
     defer second.deinit();
     try std.testing.expectEqualDeep(first.entries, second.entries);
     try std.testing.expectEqualDeep(first.collisions, second.collisions);
@@ -823,10 +868,80 @@ test "std.zig parse failure is an error" {
 }
 
 test "allocation failures propagate instead of hiding behind nulls" {
+    // Pins the first allocation site; the counting-allocator test below
+    // pins every later one.
     const files = [_]corpus.TarFile{
         .{ .path = "std/std.zig", .data = fixture_std_zig },
     };
     try std.testing.expectError(error.OutOfMemory, build(std.testing.failing_allocator, &files));
+}
+
+/// An allocator that delegates to a child but fails with `error.OutOfMemory`
+/// once `limit` allocations have succeeded. Used to pin that every `build`
+/// allocation site propagates OOM: for each `limit` below the total
+/// allocation count, `build` must fail rather than yield a silently
+/// incomplete map.
+const FailAfterN = struct {
+    child: std.mem.Allocator,
+    limit: usize,
+    count: usize = 0,
+
+    pub fn allocator(self: *FailAfterN) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        } };
+    }
+
+    fn allocFn(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *FailAfterN = @ptrCast(@alignCast(ptr));
+        if (self.count >= self.limit) return null;
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *FailAfterN = @ptrCast(@alignCast(ptr));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *FailAfterN = @ptrCast(@alignCast(ptr));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *FailAfterN = @ptrCast(@alignCast(ptr));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "OOM at any allocation point fails the build, never a partial map" {
+    // Count the allocations of a successful build first; the sequence is
+    // deterministic, so every replay below sees the same order.
+    var probe = FailAfterN{ .child = testing.allocator, .limit = std.math.maxInt(usize) };
+    var probe_map = try build(probe.allocator(), &fixture_files);
+    probe_map.deinit();
+    const total = probe.count;
+    try std.testing.expect(total > 0);
+
+    // Every failure point must surface as error.OutOfMemory: no allocation
+    // site may swallow OOM into a skipped export or a successful map.
+    var n: usize = 1;
+    while (n < total) : (n += 1) {
+        var fail_after = FailAfterN{ .child = testing.allocator, .limit = n };
+        try std.testing.expectError(
+            error.OutOfMemory,
+            build(fail_after.allocator(), &fixture_files),
+        );
+    }
+
+    // With every allocation allowed, the build succeeds.
+    var succeed = FailAfterN{ .child = testing.allocator, .limit = total };
+    var map = try build(succeed.allocator(), &fixture_files);
+    map.deinit();
 }
 
 test "unresolved export aliases are recorded, not silent" {
@@ -843,7 +958,7 @@ test "unresolved export aliases are recorded, not silent" {
         .{ .path = "std/std.zig", .data = src },
         .{ .path = "std/array_list.zig", .data = "pub const x = 1;\n" },
     };
-    const map = try build(testing.allocator, &files);
+    var map = try build(testing.allocator, &files);
     defer map.deinit();
     try std.testing.expectEqual(@as(usize, 4), map.unresolved.len);
     try std.testing.expectEqual(@as(usize, 1), map.entries.len);
@@ -900,7 +1015,7 @@ test "corpus-wide: known std aliases resolve to real source files" {
         testing.allocator.free(files);
     }
 
-    const map = try build(testing.allocator, files);
+    var map = try build(testing.allocator, files);
     defer map.deinit();
 
     const array_list = map.resolve("std.ArrayList").?;
@@ -932,7 +1047,7 @@ test "corpus-wide: every entry points at a corpus file with a std module path" {
         testing.allocator.free(files);
     }
 
-    const map = try build(testing.allocator, files);
+    var map = try build(testing.allocator, files);
     defer map.deinit();
 
     for (map.entries) |entry| {
