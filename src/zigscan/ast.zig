@@ -53,8 +53,27 @@ pub const Decl = struct {
 
 /// Something the scanner noticed but that is not a parse failure: an
 /// unsupported declaration tag, a declaration without a usable name.
+/// Diagnostics are the "unexplained" channel: `-Dstrict` makes them fatal.
 pub const Diagnostic = struct {
     message: []const u8,
+    line: usize,
+    column: usize,
+};
+
+/// A declaration position the scanner deliberately skipped. Exclusions are
+/// documented behavior, so strict mode tolerates them; anything the scanner
+/// cannot explain arrives as a `Diagnostic` instead.
+pub const ExclusionReason = enum {
+    /// A `comptime { ... }` block executes at compile time; it is not a
+    /// declaration.
+    comptime_block,
+    /// An element of a tuple-like struct (`struct { u32, u8 }`); an unnamed
+    /// type entry, not a declaration.
+    tuple_element,
+};
+
+pub const Exclusion = struct {
+    reason: ExclusionReason,
     line: usize,
     column: usize,
 };
@@ -66,6 +85,8 @@ pub const ScanResult = struct {
     allocator: std.mem.Allocator,
     decls: []Decl,
     diagnostics: []Diagnostic,
+    /// Declaration positions deliberately skipped, with their reason.
+    exclusions: []Exclusion,
     /// Number of `std.zig.Ast` parse errors; nonzero means `decls` is empty.
     errors: usize,
     source: [:0]const u8,
@@ -75,6 +96,7 @@ pub const ScanResult = struct {
         self.allocator.free(self.decls);
         for (self.diagnostics) |d| self.allocator.free(d.message);
         self.allocator.free(self.diagnostics);
+        self.allocator.free(self.exclusions);
         self.allocator.free(self.source);
         self.* = undefined;
     }
@@ -91,6 +113,45 @@ fn findIn(decls: []const Decl, name: []const u8) ?*const Decl {
         if (findIn(decl.children, name)) |found| return found;
     }
     return null;
+}
+
+const decl_kind_count = @typeInfo(DeclKind).@"enum".field_names.len;
+
+/// Aggregate declaration counts over a whole tree, for the corpus census.
+pub const DeclCounts = struct {
+    /// Every declaration node, root and nested.
+    total: u32 = 0,
+    /// Top-level declaration nodes only.
+    roots: u32 = 0,
+    /// Indexed by `@intFromEnum(DeclKind)`.
+    by_kind: [decl_kind_count]u32 = std.mem.zeroes([decl_kind_count]u32),
+
+    pub fn kindCount(self: DeclCounts, kind: DeclKind) u32 {
+        return self.by_kind[@backingInt(kind)];
+    }
+
+    pub fn add(self: *DeclCounts, other: DeclCounts) void {
+        self.total += other.total;
+        self.roots += other.roots;
+        for (&self.by_kind, other.by_kind) |*dst, src| dst.* += src;
+    }
+};
+
+/// Counts a declaration tree the way the census does: `roots` counts the
+/// top-level nodes, `total` and `by_kind` count every nested node too.
+pub fn countDecls(decls: []const Decl) DeclCounts {
+    var counts = DeclCounts{};
+    countInto(decls, true, &counts);
+    return counts;
+}
+
+fn countInto(decls: []const Decl, is_root: bool, counts: *DeclCounts) void {
+    for (decls) |decl| {
+        counts.total += 1;
+        counts.by_kind[@backingInt(decl.kind)] += 1;
+        if (is_root) counts.roots += 1;
+        countInto(decl.children, false, counts);
+    }
 }
 
 fn freeDeclTree(allocator: std.mem.Allocator, decls: []Decl) void {
@@ -128,6 +189,9 @@ pub fn scanSource(allocator: std.mem.Allocator, source: []const u8, file_path: [
         diagnostics.deinit(allocator);
     }
 
+    var exclusions: std.ArrayList(Exclusion) = .empty;
+    errdefer exclusions.deinit(allocator);
+
     // A failed parse yields diagnostics and nothing else: recovered syntax
     // trees would invent declarations that do not exist in the source.
     if (ast.errors.len != 0) {
@@ -138,16 +202,20 @@ pub fn scanSource(allocator: std.mem.Allocator, source: []const u8, file_path: [
                 "parse error: {s} near '{s}' at line {d}, column {d}",
                 .{ @tagName(parse_error.tag), ast.tokenSlice(parse_error.token), loc.line + 1, loc.column + 1 },
             );
-            try diagnostics.append(allocator, .{
+            diagnostics.append(allocator, .{
                 .message = message,
                 .line = loc.line + 1,
                 .column = loc.column + 1,
-            });
+            }) catch |err| {
+                allocator.free(message);
+                return err;
+            };
         }
         const result = ScanResult{
             .allocator = allocator,
             .decls = &.{},
             .diagnostics = try diagnostics.toOwnedSlice(allocator),
+            .exclusions = try exclusions.toOwnedSlice(allocator),
             .errors = ast.errors.len,
             .source = source_buf,
         };
@@ -161,16 +229,18 @@ pub fn scanSource(allocator: std.mem.Allocator, source: []const u8, file_path: [
         freeDeclTree(allocator, decls.items);
         decls.deinit(allocator);
     }
-    try scanDecls(allocator, &ast, ast.rootDecls(), "", null, null, &decls, &diagnostics);
+    try scanDecls(allocator, &ast, ast.rootDecls(), "", null, null, &decls, &diagnostics, &exclusions);
 
     const owned_decls = try decls.toOwnedSlice(allocator);
     const owned_diagnostics = try diagnostics.toOwnedSlice(allocator);
+    const owned_exclusions = try exclusions.toOwnedSlice(allocator);
     ast_freed = true;
     ast.deinit(allocator);
     return .{
         .allocator = allocator,
         .decls = owned_decls,
         .diagnostics = owned_diagnostics,
+        .exclusions = owned_exclusions,
         .errors = 0,
         .source = source_buf,
     };
@@ -273,10 +343,11 @@ fn containerKind(ast: *const std.zig.Ast, cd: std.zig.Ast.full.ContainerDecl) ?D
 /// `container_path` is the (borrowed) dotted path of the enclosing
 /// container; `decl_name` is the enclosing declaration's name, null at the
 /// file root. Each emitted declaration owns its own `container_path`, so
-/// siblings never share one allocation; a declaration that is skipped
-/// (diagnostic instead) gives its path allocation back. `container_kind` is
-/// non-null for members of a container; enum members are `enum_tag`s, struct
-/// and union members are `field`s.
+/// siblings never share one allocation; a declaration that is skipped —
+/// with a diagnostic or a documented exclusion — gives its path allocation
+/// back. `container_kind` is non-null for members of a container; enum
+/// members are `enum_tag`s, struct and union members are `field`s. Skipped
+/// declaration positions are recorded in `exclusions` or `diagnostics`.
 fn scanDecls(
     allocator: std.mem.Allocator,
     ast: *const std.zig.Ast,
@@ -286,54 +357,97 @@ fn scanDecls(
     container_kind: ?DeclKind,
     out: *std.ArrayList(Decl),
     diagnostics: *std.ArrayList(Diagnostic),
+    exclusions: *std.ArrayList(Exclusion),
 ) std.mem.Allocator.Error!void {
     for (nodes) |node| {
         // The path is owned here and handed to exactly one scanner; if that
-        // scanner emits no declaration, the allocation comes back.
+        // scanner emits no declaration — or fails — the allocation comes back.
         var path_owned: ?[]const u8 = null;
         if (decl_name) |name| path_owned = try joinPath(allocator, container_path, name);
         const path = path_owned orelse container_path;
-        var consumed = false;
-        switch (ast.nodeTag(node)) {
-            .fn_decl => {
-                const proto = ast.nodeData(node).node_and_node[0];
-                consumed = try scanFunction(allocator, ast, proto, path, out, diagnostics);
-            },
-            .fn_proto, .fn_proto_multi, .fn_proto_one, .fn_proto_simple => {
-                // `extern`/`export` declarations without a body are bare
-                // prototypes at declaration position.
-                consumed = try scanFunction(allocator, ast, node, path, out, diagnostics);
-            },
-            // A root `var x: T align(A) = ...` parses as `local_var_decl`
-            // despite being a file-scope declaration.
-            .simple_var_decl, .global_var_decl, .aligned_var_decl, .local_var_decl => {
-                consumed = try scanVarDecl(allocator, ast, node, path, out, diagnostics);
-            },
-            // A `comptime { ... }` block executes at compile time; it is a
-            // known non-declaration, so it is skipped without a diagnostic.
-            .@"comptime" => {},
-            .test_decl => {
-                consumed = try scanTestDecl(allocator, ast, node, path, out);
-            },
-            .container_field, .container_field_init, .container_field_align => {
-                consumed = try scanContainerMember(allocator, ast, node, path, container_kind, out, diagnostics);
-            },
-            else => {
-                try diagnostics.append(allocator, .{
-                    .message = try std.fmt.allocPrint(
-                        allocator,
-                        "unsupported declaration tag '{s}' at line {d}",
-                        .{ @tagName(ast.nodeTag(node)), lineOf(ast, ast.firstToken(node)) },
-                    ),
-                    .line = lineOf(ast, ast.firstToken(node)),
-                    .column = 1,
-                });
-            },
-        }
+        const consumed = scanOneDecl(
+            allocator,
+            ast,
+            node,
+            path,
+            container_kind,
+            out,
+            diagnostics,
+            exclusions,
+        ) catch |err| {
+            if (path_owned) |owned| allocator.free(owned);
+            return err;
+        };
         if (!consumed) {
             if (path_owned) |owned| allocator.free(owned);
         }
     }
+}
+
+/// Dispatches one declaration node to its scanner. Returns true when a
+/// declaration was emitted, meaning the emitted `Decl` owns `path`.
+fn scanOneDecl(
+    allocator: std.mem.Allocator,
+    ast: *const std.zig.Ast,
+    node: std.zig.Ast.Node.Index,
+    path: []const u8,
+    container_kind: ?DeclKind,
+    out: *std.ArrayList(Decl),
+    diagnostics: *std.ArrayList(Diagnostic),
+    exclusions: *std.ArrayList(Exclusion),
+) std.mem.Allocator.Error!bool {
+    switch (ast.nodeTag(node)) {
+        .fn_decl => {
+            const proto = ast.nodeData(node).node_and_node[0];
+            return try scanFunction(allocator, ast, proto, path, out, diagnostics);
+        },
+        .fn_proto, .fn_proto_multi, .fn_proto_one, .fn_proto_simple => {
+            // `extern`/`export` declarations without a body are bare
+            // prototypes at declaration position.
+            return try scanFunction(allocator, ast, node, path, out, diagnostics);
+        },
+        // A root `var x: T align(A) = ...` parses as `local_var_decl`
+        // despite being a file-scope declaration.
+        .simple_var_decl, .global_var_decl, .aligned_var_decl, .local_var_decl => {
+            return try scanVarDecl(allocator, ast, node, path, out, diagnostics, exclusions);
+        },
+        // A `comptime { ... }` block executes at compile time; it is a
+        // documented non-declaration, so it becomes an exclusion.
+        .@"comptime" => {
+            const first = ast.firstToken(node);
+            try exclusions.append(allocator, exclusionAt(ast, first, .comptime_block));
+            return false;
+        },
+        .test_decl => {
+            return try scanTestDecl(allocator, ast, node, path, out);
+        },
+        .container_field, .container_field_init, .container_field_align => {
+            return try scanContainerMember(allocator, ast, node, path, container_kind, out, diagnostics, exclusions);
+        },
+        else => {
+            const first = ast.firstToken(node);
+            const message = try std.fmt.allocPrint(
+                allocator,
+                "unsupported declaration tag '{s}' at line {d}",
+                .{ @tagName(ast.nodeTag(node)), lineOf(ast, first) },
+            );
+            diagnostics.append(allocator, .{
+                .message = message,
+                .line = lineOf(ast, first),
+                .column = ast.tokenLocation(0, first).column + 1,
+            }) catch |err| {
+                allocator.free(message);
+                return err;
+            };
+            return false;
+        },
+    }
+}
+
+/// An exclusion record anchored at `token`.
+fn exclusionAt(ast: *const std.zig.Ast, token: std.zig.Ast.TokenIndex, reason: ExclusionReason) Exclusion {
+    const loc = ast.tokenLocation(0, token);
+    return .{ .reason = reason, .line = loc.line + 1, .column = loc.column + 1 };
 }
 
 fn scanFunction(
@@ -355,17 +469,21 @@ fn scanFunction(
         return false;
     };
     const first = proto.firstToken();
-    try out.append(allocator, .{
+    const docs = try collectDocs(allocator, ast, first);
+    out.append(allocator, .{
         .name = ast.tokenSlice(name_token),
         .kind = .function,
         .container_path = container_path,
         // The prototype node stops before the body block.
         .signature_text = nodeSpan(ast, proto_node),
-        .docs = try collectDocs(allocator, ast, first),
+        .docs = docs,
         .line = lineOf(ast, first),
         .public = proto.visib_token != null,
         .children = &.{},
-    });
+    }) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        return err;
+    };
     return true;
 }
 
@@ -376,6 +494,7 @@ fn scanVarDecl(
     container_path: []const u8,
     out: *std.ArrayList(Decl),
     diagnostics: *std.ArrayList(Diagnostic),
+    exclusions: *std.ArrayList(Exclusion),
 ) std.mem.Allocator.Error!bool {
     const mut_token = ast.nodeMainToken(node);
     const vis = scanVisibility(ast, mut_token);
@@ -415,18 +534,29 @@ fn scanVarDecl(
                 freeDeclTree(allocator, members.items);
                 members.deinit(allocator);
             }
-            try scanDecls(allocator, ast, cd.ast.members, container_path, name, kind, &members, diagnostics);
-            try out.append(allocator, .{
+            try scanDecls(allocator, ast, cd.ast.members, container_path, name, kind, &members, diagnostics, exclusions);
+            const docs = try collectDocs(allocator, ast, vis.first);
+            const children = members.toOwnedSlice(allocator) catch |err| {
+                if (docs.len != 0) allocator.free(docs);
+                return err;
+            };
+            // `members` is consumed; its errdefer only sees an empty list.
+            out.append(allocator, .{
                 .name = name,
                 .kind = kind,
                 .container_path = container_path,
                 // Everything up to the body brace is the signature.
                 .signature_text = headerBeforeBrace(ast, node, vis.first, cd.ast.main_token),
-                .docs = try collectDocs(allocator, ast, vis.first),
+                .docs = docs,
                 .line = lineOf(ast, vis.first),
                 .public = vis.public,
-                .children = try members.toOwnedSlice(allocator),
-            });
+                .children = children,
+            }) catch |err| {
+                if (docs.len != 0) allocator.free(docs);
+                freeDeclTree(allocator, children);
+                allocator.free(children);
+                return err;
+            };
             return true;
         }
         if (ast.nodeTag(init) == .error_set_decl) {
@@ -435,16 +565,20 @@ fn scanVarDecl(
         }
     }
 
-    try out.append(allocator, .{
+    const docs = try collectDocs(allocator, ast, vis.first);
+    out.append(allocator, .{
         .name = name,
         .kind = base_kind,
         .container_path = container_path,
         .signature_text = nodeSpan(ast, node),
-        .docs = try collectDocs(allocator, ast, vis.first),
+        .docs = docs,
         .line = lineOf(ast, vis.first),
         .public = vis.public,
         .children = &.{},
-    });
+    }) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        return err;
+    };
     return true;
 }
 
@@ -457,15 +591,19 @@ fn unsupported(
     reason: []const u8,
 ) !void {
     const line = lineOf(ast, token);
-    try diagnostics.append(allocator, .{
-        .message = try std.fmt.allocPrint(
-            allocator,
-            "unsupported declaration near '{s}' at line {d}: {s}",
-            .{ ast.tokenSlice(token), line, reason },
-        ),
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "unsupported declaration near '{s}' at line {d}: {s}",
+        .{ ast.tokenSlice(token), line, reason },
+    );
+    diagnostics.append(allocator, .{
+        .message = message,
         .line = line,
         .column = ast.tokenLocation(0, token).column + 1,
-    });
+    }) catch |err| {
+        allocator.free(message);
+        return err;
+    };
 }
 
 /// Exact source of the declaration from its first token up to (excluding)
@@ -509,30 +647,47 @@ fn scanErrorSetDecl(
     while (t < rbrace) : (t += 1) {
         switch (ast.tokenTag(t)) {
             .comma, .doc_comment, .container_doc_comment => {},
-            .identifier => try members.append(allocator, .{
-                .name = ast.tokenSlice(t),
-                .kind = .error_member,
-                .container_path = try joinPath(allocator, container_path, name),
-                .signature_text = ast.tokenSlice(t),
-                .docs = "",
-                .line = lineOf(ast, t),
-                .public = false,
-                .children = &.{},
-            }),
+            .identifier => {
+                // A `///` doc comment directly above a member belongs to it.
+                const docs = try collectDocs(allocator, ast, t);
+                const member_path = try joinPath(allocator, container_path, name);
+                const member: Decl = .{
+                    .name = ast.tokenSlice(t),
+                    .kind = .error_member,
+                    .container_path = member_path,
+                    .signature_text = ast.tokenSlice(t),
+                    .docs = docs,
+                    .line = lineOf(ast, t),
+                    .public = false,
+                    .children = &.{},
+                };
+                members.append(allocator, member) catch |err| {
+                    if (docs.len != 0) allocator.free(docs);
+                    allocator.free(member_path);
+                    return err;
+                };
+            },
             else => try unsupported(allocator, diagnostics, ast, t, "error set member"),
         }
     }
 
-    try out.append(allocator, .{
+    const docs = try collectDocs(allocator, ast, vis.first);
+    const children = try members.toOwnedSlice(allocator);
+    out.append(allocator, .{
         .name = name,
         .kind = .error_set,
         .container_path = container_path,
         .signature_text = tokenSpan(ast, vis.first, lbrace),
-        .docs = try collectDocs(allocator, ast, vis.first),
+        .docs = docs,
         .line = lineOf(ast, vis.first),
         .public = vis.public,
-        .children = try members.toOwnedSlice(allocator),
-    });
+        .children = children,
+    }) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        freeDeclTree(allocator, children);
+        allocator.free(children);
+        return err;
+    };
 }
 
 /// `test "name" {}`, `test identifier {}`, or bare `test {}`.
@@ -547,16 +702,20 @@ fn scanTestDecl(
     const name_token = ast.nodeData(node).opt_token_and_node[0].unwrap();
     // Without a name token the `test` keyword itself names the declaration.
     const last = name_token orelse test_token;
-    try out.append(allocator, .{
+    const docs = try collectDocs(allocator, ast, test_token);
+    out.append(allocator, .{
         .name = ast.tokenSlice(last),
         .kind = .@"test",
         .container_path = container_path,
         .signature_text = tokenSpan(ast, test_token, last),
-        .docs = try collectDocs(allocator, ast, test_token),
+        .docs = docs,
         .line = lineOf(ast, test_token),
         .public = false,
         .children = &.{},
-    });
+    }) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        return err;
+    };
     return true;
 }
 
@@ -570,6 +729,7 @@ fn scanContainerMember(
     container_kind: ?DeclKind,
     out: *std.ArrayList(Decl),
     diagnostics: *std.ArrayList(Diagnostic),
+    exclusions: *std.ArrayList(Exclusion),
 ) !bool {
     const cf = ast.fullContainerField(node) orelse {
         try unsupported(allocator, diagnostics, ast, ast.firstToken(node), "container field");
@@ -581,21 +741,29 @@ fn scanContainerMember(
     // declaration, so it is skipped without a diagnostic. In enums the bare
     // identifier *is* the tag name, and in unions a bare member is a valid
     // payload-less tag.
-    if (container_kind == .struct_ and cf.ast.tuple_like) return false;
+    if (container_kind == .struct_ and cf.ast.tuple_like) {
+        try exclusions.append(allocator, exclusionAt(ast, name_token, .tuple_element));
+        return false;
+    }
     if (ast.tokenTag(name_token) != .identifier) {
         try unsupported(allocator, diagnostics, ast, name_token, "container member without a plain identifier name");
         return false;
     }
-    try out.append(allocator, .{
+    const first = cf.firstToken();
+    const docs = try collectDocs(allocator, ast, first);
+    out.append(allocator, .{
         .name = ast.tokenSlice(name_token),
         .kind = if (container_kind == .enum_) .enum_tag else .field,
         .container_path = container_path,
         .signature_text = nodeSpan(ast, node),
-        .docs = try collectDocs(allocator, ast, cf.firstToken()),
-        .line = lineOf(ast, cf.firstToken()),
+        .docs = docs,
+        .line = lineOf(ast, first),
         .public = false,
         .children = &.{},
-    });
+    }) catch |err| {
+        if (docs.len != 0) allocator.free(docs);
+        return err;
+    };
     return true;
 }
 
@@ -742,6 +910,54 @@ test "extern function without body keeps its prototype signature" {
     try testing.expectEqualStrings("pub extern \"c\" fn cfunc() void", r.decls[0].signature_text);
 }
 
+test "root export functions are captured without pub" {
+    const src =
+        \\export fn exported() void {}
+        \\export fn ext2() void;
+    ;
+    var r = try scanSource(testing.allocator, src, "export.zig");
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 2), r.decls.len);
+    try testing.expectEqual(DeclKind.function, r.decls[0].kind);
+    try testing.expectEqualStrings("exported", r.decls[0].name);
+    // `export` is not `pub`: the declaration stays private.
+    try testing.expect(!r.decls[0].public);
+    try testing.expectEqualStrings("export fn exported() void", r.decls[0].signature_text);
+    // Without a body the declaration is a bare prototype node.
+    try testing.expectEqualStrings("export fn ext2() void", r.decls[1].signature_text);
+    try testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+}
+
+test "extern blocks are parse errors in 0.17.1, not declarations" {
+    // `extern "c" { ... }` does not parse in the 0.17.1 grammar; the file
+    // must yield diagnostics and zero declarations, never invented nodes.
+    const src =
+        \\extern "c" {
+        \\    fn f() void;
+        \\}
+    ;
+    var r = try scanSource(testing.allocator, src, "externblock.zig");
+    defer r.deinit();
+    try testing.expect(r.errors > 0);
+    try testing.expectEqual(@as(usize, 0), r.decls.len);
+    try testing.expect(r.diagnostics.len > 0);
+}
+
+test "error set members carry their doc comments" {
+    const src =
+        \\pub const Err = error {
+        \\    /// Bad thing.
+        \\    Bad,
+        \\    Worse,
+        \\};
+    ;
+    var r = try scanSource(testing.allocator, src, "errdocs.zig");
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 2), r.decls[0].children.len);
+    try testing.expectEqualStrings("Bad thing.", r.decls[0].children[0].docs);
+    try testing.expectEqualStrings("", r.decls[0].children[1].docs);
+}
+
 test "line numbers are 1-based and point at the first token" {
     const src =
         \\const a = 1;
@@ -784,6 +1000,10 @@ test "comptime blocks are skipped silently, not diagnosed" {
     try testing.expectEqual(@as(usize, 0), r.diagnostics.len);
     try testing.expectEqual(@as(usize, 1), r.decls.len);
     try testing.expectEqualStrings("ok", r.decls[0].name);
+    // The skip is a documented exclusion, not a diagnostic.
+    try testing.expectEqual(@as(usize, 1), r.exclusions.len);
+    try testing.expectEqual(ExclusionReason.comptime_block, r.exclusions[0].reason);
+    try testing.expectEqual(@as(usize, 1), r.exclusions[0].line);
 }
 
 test "tuple struct elements are skipped silently, not diagnosed" {
@@ -797,6 +1017,9 @@ test "tuple struct elements are skipped silently, not diagnosed" {
     try testing.expectEqual(@as(usize, 1), r.decls.len);
     try testing.expectEqualStrings("T", r.decls[0].name);
     try testing.expectEqual(@as(usize, 0), r.decls[0].children.len);
+    try testing.expectEqual(@as(usize, 2), r.exclusions.len);
+    try testing.expectEqual(ExclusionReason.tuple_element, r.exclusions[0].reason);
+    try testing.expectEqual(ExclusionReason.tuple_element, r.exclusions[1].reason);
 }
 
 test "unsupported declarations become diagnostics, not decls" {
@@ -839,7 +1062,7 @@ test "corpus-wide: every std file parses with zero errors" {
     }
 }
 
-test "ast candidate count matches the manifest census" {
+test "ast candidate counts match the manifest census and census.json" {
     var c = try corpus.load("vendor/zig-0.17.1", testing.allocator);
     defer c.deinit();
     const files = try corpus.listStdTar(c.std_tar, testing.allocator);
@@ -847,12 +1070,52 @@ test "ast candidate count matches the manifest census" {
         corpus.freeTarFiles(testing.allocator, files);
         testing.allocator.free(files);
     }
+    var census = try corpus.loadCensus("vendor/zig-0.17.1", testing.allocator);
+    defer census.deinit();
 
-    var candidates: usize = 0;
+    // One census entry per std file, and the census is sorted by path.
+    try testing.expectEqual(@as(usize, c.manifest.counts.std_files), census.files.len);
+    for (1..census.files.len) |i| {
+        try testing.expect(
+            std.mem.order(u8, census.files[i - 1].path, census.files[i].path) == .lt,
+        );
+    }
+
+    var sum = DeclCounts{};
     for (files) |file| {
         var r = try scanSource(testing.allocator, file.data, file.path);
         defer r.deinit();
-        candidates += r.decls.len;
+        const counts = countDecls(r.decls);
+        sum.add(counts);
+
+        // The per-file census entry must match a fresh scan exactly.
+        const entry = for (census.files) |f| {
+            if (std.mem.eql(u8, f.path, file.path)) break f;
+        } else {
+            return error.MissingCensusEntry;
+        };
+        try testing.expectEqual(counts.total, entry.candidates);
+        try testing.expectEqual(counts.roots, entry.roots);
+        try testing.expectEqual(counts.kindCount(.function), censusKindCount(entry, .function));
+        try testing.expectEqual(counts.kindCount(.constant), censusKindCount(entry, .constant));
+        try testing.expectEqual(counts.kindCount(.@"test"), censusKindCount(entry, .@"test"));
+        try testing.expectEqual(counts.total, entry.by_kind_total());
     }
-    try testing.expectEqual(c.manifest.counts.ast_candidates, candidates);
+
+    // The manifest aggregates the same totals, with every kind named.
+    try testing.expectEqual(@as(u32, sum.total), c.manifest.counts.ast_candidates);
+    try testing.expectEqual(@as(u32, sum.roots), c.manifest.counts.ast_roots);
+    for (c.manifest.counts.ast_by_kind) |kc| {
+        const kind = std.meta.stringToEnum(DeclKind, kc.kind) orelse return error.UnknownCensusKind;
+        try testing.expectEqual(@as(u32, sum.kindCount(kind)), kc.count);
+    }
+}
+
+/// The census count for one `DeclKind` in a `census.json` entry; kinds with
+/// no occurrences are absent from `by_kind` and count as zero.
+fn censusKindCount(entry: corpus.CensusFile, kind: DeclKind) u32 {
+    for (entry.by_kind) |kc| {
+        if (std.mem.eql(u8, kc.kind, @tagName(kind))) return kc.count;
+    }
+    return 0;
 }

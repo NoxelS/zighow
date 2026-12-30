@@ -13,6 +13,8 @@ pub const version = "0.17.1";
 pub const manifest_path = "manifest.json";
 pub const langref_path = "langref.html";
 pub const std_tar_path = "sources.tar";
+/// Per-file AST declaration census, generated beside the pinned files.
+pub const census_path = "census.json";
 
 /// A manifest is a few hundred bytes; refuse to read anything absurd.
 const max_manifest_bytes: usize = 64 * 1024;
@@ -36,6 +38,12 @@ pub const File = struct {
     sha256: []const u8,
 };
 
+/// One declaration kind and how many of them were counted.
+pub const KindCount = struct {
+    kind: []const u8,
+    count: u32,
+};
+
 /// Corpus statistics that later stages check against what they extract.
 pub const Counts = struct {
     headings: u32,
@@ -43,8 +51,13 @@ pub const Counts = struct {
     grammar_rules: u32,
     std_files: u32,
     std_bytes: u64,
-    /// Top-level declarations the AST scanner extracts across all std files.
+    /// Every declaration node the AST scanner extracts across all std
+    /// files, top-level and nested.
     ast_candidates: u32 = 0,
+    /// Top-level declaration nodes only.
+    ast_roots: u32 = 0,
+    /// Aggregate counts per declaration kind, in `DeclKind` order.
+    ast_by_kind: []const KindCount = &.{},
 };
 
 /// `manifest.json`: what the vendored corpus is, and what it must contain.
@@ -112,6 +125,55 @@ pub const TarFile = struct {
     path: []const u8,
     data: []const u8,
 };
+
+/// One `census.json` entry: what a fresh AST scan of one std file finds.
+pub const CensusFile = struct {
+    path: []const u8,
+    /// Top-level plus nested declaration nodes.
+    candidates: u32,
+    /// Top-level declaration nodes.
+    roots: u32,
+    /// Per-kind counts; kinds with zero occurrences are absent.
+    by_kind: []const KindCount,
+
+    pub fn by_kind_total(self: CensusFile) u32 {
+        var sum: u32 = 0;
+        for (self.by_kind) |kc| sum += kc.count;
+        return sum;
+    }
+};
+
+const CensusRoot = struct {
+    files: []CensusFile,
+};
+
+/// The parsed `census.json`.
+pub const Census = struct {
+    files: []CensusFile,
+    /// Owns everything above; released by `deinit`.
+    parsed: std.json.Parsed(CensusRoot),
+
+    pub fn deinit(self: *Census) void {
+        self.parsed.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Refuse to read anything absurd; the census is a few tens of kilobytes.
+const max_census_bytes: usize = 1024 * 1024;
+
+/// Reads `census.json` out of `dir`.
+pub fn loadCensus(dir: []const u8, allocator: std.mem.Allocator) !Census {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const text = try readFile(io, dir, census_path, allocator, .limited(max_census_bytes));
+    defer allocator.free(text);
+    const parsed = try std.json.parseFromSlice(CensusRoot, allocator, text, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    errdefer parsed.deinit();
+    return .{ .files = parsed.value.files, .parsed = parsed };
+}
 
 /// Streams every regular file out of a raw `sources.tar` byte buffer.
 /// `std.tar.Iterator` walks the archive; this file never parses tar headers

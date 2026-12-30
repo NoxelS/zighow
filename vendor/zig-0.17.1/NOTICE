@@ -22,6 +22,12 @@ sources.tar
 a corpus whose size or hash does not match, so a corrupted or silently updated
 copy fails loudly instead of producing a different artifact.
 
+`census.json` is not Zig Project material: it is generated from
+`sources.tar` by zighow's AST scanner (a deterministic per-file declaration
+census, sorted by path), and the `counts.ast_*` values in `manifest.json`
+aggregate it. It carries no hash pin of its own; the census tests re-scan the
+archive and compare against it.
+
 Byte-count notes, verified against the vendored files:
 
   * `langref.html` is 984,982 bytes on disk and 984,603 Unicode code points,

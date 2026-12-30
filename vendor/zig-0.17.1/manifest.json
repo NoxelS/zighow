@@ -4,5 +4,5 @@
     {"path": "langref.html", "url": "https://ziglang.org/documentation/0.17.1/", "bytes": 984982, "sha256": "253e0d40c3bdecdec02b19f3e19fffcd0270b1197bf86662efff2a1536a01337"},
     {"path": "sources.tar", "url": "https://ziglang.org/documentation/0.17.1/std/sources.tar", "bytes": 17620480, "sha256": "14dd4ebe11350a8a34112fc9ed2f9948f7d0005454eba5cea582cbc07761cb73"}
   ],
-  "counts": {"headings": 354, "pre_blocks": 833, "grammar_rules": 272, "std_files": 538, "std_bytes": 17210039, "ast_candidates": 20491}
+  "counts": {"headings": 354, "pre_blocks": 833, "grammar_rules": 272, "std_files": 538, "std_bytes": 17210039, "ast_candidates": 71479, "ast_roots": 20491, "ast_by_kind": [{"kind": "function", "count": 11029}, {"kind": "constant", "count": 14801}, {"kind": "variable", "count": 62}, {"kind": "struct_", "count": 2750}, {"kind": "enum_", "count": 784}, {"kind": "union_", "count": 176}, {"kind": "opaque", "count": 59}, {"kind": "error_set", "count": 128}, {"kind": "field", "count": 12447}, {"kind": "enum_tag", "count": 26772}, {"kind": "error_member", "count": 475}, {"kind": "test", "count": 1996}]}
 }
