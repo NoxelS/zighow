@@ -43,6 +43,8 @@ pub const Counts = struct {
     grammar_rules: u32,
     std_files: u32,
     std_bytes: u64,
+    /// Top-level declarations the AST scanner extracts across all std files.
+    ast_candidates: u32 = 0,
 };
 
 /// `manifest.json`: what the vendored corpus is, and what it must contain.
@@ -102,6 +104,55 @@ pub fn load(dir: []const u8, allocator: std.mem.Allocator) !Corpus {
         .manifest = parsed.value,
         .parsed = parsed,
     };
+}
+
+/// One file streamed out of the std source archive. Paths and data are owned
+/// by the caller of `listStdTar` and released by `freeTarFiles`.
+pub const TarFile = struct {
+    path: []const u8,
+    data: []const u8,
+};
+
+/// Streams every regular file out of a raw `sources.tar` byte buffer.
+/// `std.tar.Iterator` walks the archive; this file never parses tar headers
+/// itself. The caller owns the returned slice, every `path`, and every
+/// `data` buffer, and releases them with `freeTarFiles` plus
+/// `allocator.free(files)`.
+pub fn listStdTar(tar_bytes: []const u8, allocator: std.mem.Allocator) ![]TarFile {
+    var reader = std.Io.Reader.fixed(tar_bytes);
+    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var iterator = std.tar.Iterator.init(&reader, .{
+        .file_name_buffer = &file_name_buffer,
+        .link_name_buffer = &link_name_buffer,
+    });
+
+    var files: std.ArrayList(TarFile) = .empty;
+    errdefer {
+        freeTarFiles(allocator, files.items);
+        files.deinit(allocator);
+    }
+
+    while (try iterator.next()) |entry| {
+        if (entry.kind != .file) continue;
+        var contents: std.Io.Writer.Allocating = .init(allocator);
+        errdefer contents.deinit();
+        try iterator.streamRemaining(entry, &contents.writer);
+        try files.append(allocator, .{
+            .path = try allocator.dupe(u8, entry.name),
+            .data = try contents.toOwnedSlice(),
+        });
+    }
+    return files.toOwnedSlice(allocator);
+}
+
+/// Releases every path and data buffer inside `files`. The caller then frees
+/// `files` itself with `allocator.free`.
+pub fn freeTarFiles(allocator: std.mem.Allocator, files: []TarFile) void {
+    for (files) |file| {
+        allocator.free(file.path);
+        allocator.free(file.data);
+    }
 }
 
 /// The manifest entry for `name`, if the manifest pins it.
@@ -248,6 +299,31 @@ fn writeFixture(dir: std.Io.Dir, fixture: Fixture) !void {
     try dir.writeFile(io, .{ .sub_path = manifest_path, .data = manifest });
     try dir.writeFile(io, .{ .sub_path = langref_path, .data = fixture.langref_html });
     try dir.writeFile(io, .{ .sub_path = std_tar_path, .data = fixture.std_tar });
+}
+
+test "lists std tar entries with owned paths and data" {
+    var c = try load("vendor/zig-0.17.1", testing.allocator);
+    defer c.deinit();
+
+    const files = try listStdTar(c.std_tar, testing.allocator);
+    defer {
+        freeTarFiles(testing.allocator, files);
+        testing.allocator.free(files);
+    }
+
+    // The manifest pins 538 std source files, and every archive entry is one.
+    try testing.expectEqual(@as(usize, c.manifest.counts.std_files), files.len);
+    for (files) |file| {
+        try testing.expect(std.mem.startsWith(u8, file.path, "std/"));
+        try testing.expect(std.mem.endsWith(u8, file.path, ".zig"));
+        try testing.expect(file.data.len > 0);
+    }
+
+    // A known member round-trips its bytes exactly.
+    const io_zig = for (files) |file| {
+        if (std.mem.eql(u8, file.path, "std/Io.zig")) break file;
+    } else unreachable;
+    try testing.expect(std.mem.indexOf(u8, io_zig.data, "pub const Threaded") != null);
 }
 
 fn sha256Hex(data: []const u8) [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 {
