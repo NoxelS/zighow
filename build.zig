@@ -9,6 +9,7 @@ const test_sources = [_][]const u8{
     "src/langref.zig",
     "src/grammar.zig",
     "src/zigscan/ast.zig",
+    "src/zigscan/modules.zig",
 };
 
 pub fn build(b: *std.Build) void {
