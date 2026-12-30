@@ -209,12 +209,12 @@ pub fn extract(allocator: std.mem.Allocator, html_bytes: []const u8) !LanguageRe
 
             const is_example_container = std.mem.eql(u8, tag, "figure") or std.mem.eql(u8, tag, "pre");
             if (!is_example_container) {
-                const text = try ownedText(sibling, .{ .normalize_whitespace = true, .unescape = true }, allocator);
-                if (std.mem.trim(u8, text, " \t\r\n").len != 0) {
+                const block = try proseBlock(sibling, allocator);
+                if (block.len != 0) {
                     if (section.body.items.len > 0) try section.body.append(allocator, '\n');
-                    try section.body.appendSlice(allocator, text);
+                    try section.body.appendSlice(allocator, block);
                 }
-                allocator.free(text);
+                allocator.free(block);
             }
             try collectExamples(sibling, &examples, &section.example_ids, lines, allocator);
             sibling = sibling.nextSibling() orelse break;
@@ -346,6 +346,98 @@ fn ownedText(node: Node, comptime text_options: html.TextOptions, allocator: std
     return try allocator.dupe(u8, result.value);
 }
 
+/// Elements whose text belongs to another record or is never prose: a
+/// `<pre>` subtree is verbatim `Example.code`, a `<figcaption>` subtree is
+/// `Example.caption`, and `<script>`/`<style>` carry no reference prose.
+/// Section bodies must not repeat any of it.
+fn isNonProseTag(tag: []const u8) bool {
+    return std.mem.eql(u8, tag, "pre") or std.mem.eql(u8, tag, "figcaption") or std.mem.eql(u8, tag, "script") or std.mem.eql(u8, tag, "style");
+}
+
+/// Whether `node`'s subtree contains any non-prose element.
+fn subtreeHasNonProse(node: Node) bool {
+    if (isNonProseTag(node.tagName())) return true;
+    var children = node.children();
+    while (children.next()) |child| {
+        if (subtreeHasNonProse(child)) return true;
+    }
+    return false;
+}
+
+/// Decoded prose of `node`'s subtree, excluding non-prose subtrees, with
+/// whitespace runs collapsed and the ends trimmed.
+fn proseBlock(node: Node, allocator: std.mem.Allocator) ![]const u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendProse(&out, node, allocator);
+    const collapsed = try collapseWhitespace(out.items, allocator);
+    out.deinit(allocator);
+    return collapsed;
+}
+
+/// Appends `node`'s prose text to `out`. A subtree proven free of non-prose
+/// elements goes through zhtml's decoded-text API in one piece; a mixed
+/// subtree is walked child by child in the parser's pre-order node storage,
+/// so inline text next to a `<pre>` survives without its code text.
+fn appendProse(out: *std.ArrayList(u8), node: Node, allocator: std.mem.Allocator) !void {
+    if (!subtreeHasNonProse(node)) {
+        const text = try ownedText(node, .{ .normalize_whitespace = true, .unescape = true }, allocator);
+        defer allocator.free(text);
+        try out.appendSlice(allocator, text);
+        return;
+    }
+
+    const doc = node.doc;
+    const parent_index = node.index;
+    var idx: usize = @intCast(parent_index + 1);
+    const end: usize = @intCast(node.raw().subtree_end);
+    while (idx <= end) {
+        const child = doc.nodeAt(@intCast(idx));
+        if (child.raw().parent != parent_index) {
+            // Deeper than a direct child: pre-order storage keeps subtrees
+            // contiguous, so this node belongs to an earlier child.
+            idx += 1;
+            continue;
+        }
+        if (child.isText()) {
+            // Whitespace stays raw here: zhtml's normalizer trims segment
+            // ends, which would glue "see " and " tail" into "seetail". The
+            // block-level collapse below normalizes the joined result.
+            const text = try ownedText(child, .{ .normalize_whitespace = false, .unescape = true }, allocator);
+            defer allocator.free(text);
+            try out.appendSlice(allocator, text);
+            idx += 1;
+        } else if (isNonProseTag(child.tagName())) {
+            // Jump past the whole skipped subtree.
+            idx = @as(usize, @intCast(child.raw().subtree_end)) + 1;
+        } else {
+            try appendProse(out, child, allocator);
+            idx = @as(usize, @intCast(child.raw().subtree_end)) + 1;
+        }
+    }
+}
+
+/// Collapses whitespace runs to single spaces and trims the ends.
+fn collapseWhitespace(text: []const u8, allocator: std.mem.Allocator) ![]const u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var prev_space = true; // start trimmed
+    for (text) |c| {
+        const is_space = c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0x0b or c == 0x0c;
+        if (is_space) {
+            if (!prev_space) try out.append(allocator, ' ');
+            prev_space = true;
+        } else {
+            try out.append(allocator, c);
+            prev_space = false;
+        }
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Maps byte offsets to 1-based line numbers via the source's newlines.
 const LineIndex = struct {
     /// Byte offset at which each 1-based line starts.
@@ -454,6 +546,32 @@ test "langref: nested examples belong to the enclosing section" {
     try testing.expectEqualStrings("list code", r.examples[1].code);
     try testing.expectEqualStrings("cap", r.examples[1].caption);
     try testing.expectEqualSlices(u32, &.{ 0, 1 }, r.sections[0].example_ids);
+}
+
+test "langref: bodies exclude example code and caption text" {
+    const src = try readFixture("body_examples.html", testing.allocator);
+    defer testing.allocator.free(src);
+
+    var r = try extract(testing.allocator, src);
+    defer r.deinit();
+
+    // Every example's text is owned by the example record, never by the body:
+    // bare pre, table-cell pre, inline text around a pre, and a figure nested
+    // in a list item.
+    try testing.expectEqualStrings(
+        "intro text & more\ninside wrap\nsee tail\nlist prose",
+        r.sections[0].body,
+    );
+    try testing.expect(std.mem.indexOf(u8, r.sections[0].body, "code") == null);
+    try testing.expect(std.mem.indexOf(u8, r.sections[0].body, "cap") == null);
+
+    try testing.expectEqual(@as(usize, 4), r.examples.len);
+    try testing.expectEqualStrings("secret code", r.examples[0].code);
+    try testing.expectEqualStrings("cell code", r.examples[1].code);
+    try testing.expectEqualStrings("mid code", r.examples[2].code);
+    try testing.expectEqualStrings("list code", r.examples[3].code);
+    try testing.expectEqualStrings("cap", r.examples[3].caption);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, r.sections[0].example_ids);
 }
 
 test "langref: heading titles skip permalink anchors" {
