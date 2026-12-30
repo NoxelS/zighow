@@ -7,9 +7,10 @@
 //! nodes are assembled from the corpus (Task 7).
 //!
 //! Invariants enforced at insertion (fatal errors):
-//! - Node ids are unique (`error.DuplicateNode`).
-//! - Aliases are unique across the whole graph, including within one node
-//!   (`error.DuplicateAlias`).
+//! - Node ids are unique (`error.DuplicateNode`) and non-empty
+//!   (`error.EmptyId`); titles are non-empty (`error.EmptyTitle`).
+//! - Aliases are unique across the whole graph, including within one node,
+//!   and may not equal the node's own id (`error.DuplicateAlias`).
 //! - Edge endpoints reference existing nodes (`error.MissingTarget`).
 //! - No duplicate edges: same `(src, dst, kind, evidence)`; `weight` is an
 //!   attribute, not part of edge identity (`error.DuplicateEdge`).
@@ -17,7 +18,8 @@
 //! Invariants reported non-fatally by `validate` (into `issues`):
 //! - Every non-builtin node has a `source_path`.
 //! - Every example node has exactly one outgoing `example_of` edge to its
-//!   owner symbol.
+//!   owner; the owner must be a symbol, section, module, or note, and the
+//!   edge may not target the example itself.
 //!
 //! Nodes keep insertion order and receive sequential `u32` ids. Edges are
 //! stored in insertion order; `sortedEdges` returns a copy ordered by
@@ -166,10 +168,14 @@ pub const Graph = struct {
     }
 
     pub fn addNode(self: *Graph, node: Node) !u32 {
+        if (node.id.len == 0) return error.EmptyId;
+        if (node.title.len == 0) return error.EmptyTitle;
         if (self.id_index.contains(node.id)) return error.DuplicateNode;
         for (node.aliases, 0..) |alias, i| {
-            // Aliases share the id namespace: an alias may not shadow any
-            // node's canonical id, another alias, or a sibling alias.
+            // Aliases share the id namespace: an alias may not equal the
+            // node's own id, shadow any other node's canonical id, another
+            // alias, or a sibling alias.
+            if (std.mem.eql(u8, alias, node.id)) return error.DuplicateAlias;
             if (self.alias_index.contains(alias) or self.id_index.contains(alias)) {
                 return error.DuplicateAlias;
             }
@@ -226,12 +232,28 @@ pub const Graph = struct {
             if (node.kind == .example) {
                 var owners: u32 = 0;
                 for (self.edges.items) |edge| {
-                    if (edge.kind == .example_of and edge.src == idx) owners += 1;
+                    if (edge.kind != .example_of or edge.src != idx) continue;
+                    if (edge.dst == idx) {
+                        try self.addIssue(node.id, "example_of edge targets the example itself");
+                        continue;
+                    }
+                    const target = self.nodes.items[edge.dst];
+                    if (!isOwnerKind(target.kind)) {
+                        const message = try std.fmt.allocPrint(
+                            self.allocator,
+                            "example_of target '{s}' has kind {s}; owners must be symbol, section, module, or note",
+                            .{ target.id, @tagName(target.kind) },
+                        );
+                        defer self.allocator.free(message);
+                        try self.addIssue(node.id, message);
+                        continue;
+                    }
+                    owners += 1;
                 }
                 if (owners != 1) {
                     const message = try std.fmt.allocPrint(
                         self.allocator,
-                        "example has {d} example_of owner edges; expected exactly 1",
+                        "example has {d} valid example_of owner edges; expected exactly 1",
                         .{owners},
                     );
                     defer self.allocator.free(message);
@@ -239,6 +261,11 @@ pub const Graph = struct {
                 }
             }
         }
+    }
+
+    /// Kinds that may own an example through an `example_of` edge.
+    fn isOwnerKind(kind: NodeKind) bool {
+        return kind == .symbol or kind == .section or kind == .module or kind == .note;
     }
 
     /// Returns a copy of the edges sorted by `(src, kind, dst, evidence)`
@@ -397,6 +424,20 @@ test "alias repeated inside one node is rejected" {
     try testing.expectError(error.DuplicateAlias, dup);
 }
 
+test "alias equal to own id is rejected" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    const dup = g.addNode(.{ .id = "std.foo", .kind = .symbol, .title = "foo", .source_path = "std/foo.zig", .aliases = &.{"std.foo"} });
+    try testing.expectError(error.DuplicateAlias, dup);
+}
+
+test "empty id or title is rejected" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    try testing.expectError(error.EmptyId, g.addNode(.{ .id = "", .kind = .section, .title = "A" }));
+    try testing.expectError(error.EmptyTitle, g.addNode(.{ .id = "a", .kind = .section, .title = "" }));
+}
+
 test "non-builtin node without source path is reported" {
     var g = Graph.init(testing.allocator);
     defer g.deinit();
@@ -444,6 +485,48 @@ test "example with two owner edges is reported" {
     try g.validate();
     try testing.expectEqual(@as(usize, 1), g.issues.items.len);
     try testing.expectEqualStrings("ex:1", g.issues.items[0].node_id);
+}
+
+test "example_of self-edge is reported" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    _ = try g.addNode(.{ .id = "ex:1", .kind = .example, .title = "example", .source_path = "example.zig" });
+    try g.addEdge(0, 0, .example_of, 1.0, "");
+    try g.validate();
+    try testing.expectEqual(@as(usize, 2), g.issues.items.len);
+    try testing.expectEqualStrings("example_of edge targets the example itself", g.issues.items[0].message);
+    try testing.expectEqualStrings("example has 0 valid example_of owner edges; expected exactly 1", g.issues.items[1].message);
+}
+
+test "example_of edge to non-owner kind is reported" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    _ = try g.addNode(.{ .id = "ex:1", .kind = .example, .title = "example", .source_path = "example.zig" });
+    _ = try g.addNode(.{ .id = "std.ext", .kind = .external, .title = "ext", .source_path = "ext.zig" });
+    try g.addEdge(0, 1, .example_of, 1.0, "");
+    try g.validate();
+    try testing.expectEqual(@as(usize, 2), g.issues.items.len);
+    try testing.expectEqualStrings("example_of target 'std.ext' has kind external; owners must be symbol, section, module, or note", g.issues.items[0].message);
+    try testing.expectEqualStrings("example has 0 valid example_of owner edges; expected exactly 1", g.issues.items[1].message);
+}
+
+test "example_of owner kinds symbol, section, module, note are accepted" {
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    _ = try g.addNode(.{ .id = "ex:1", .kind = .example, .title = "e1", .source_path = "e1.zig" });
+    _ = try g.addNode(.{ .id = "ex:2", .kind = .example, .title = "e2", .source_path = "e2.zig" });
+    _ = try g.addNode(.{ .id = "ex:3", .kind = .example, .title = "e3", .source_path = "e3.zig" });
+    _ = try g.addNode(.{ .id = "ex:4", .kind = .example, .title = "e4", .source_path = "e4.zig" });
+    _ = try g.addNode(.{ .id = "sym", .kind = .symbol, .title = "sym", .source_path = "sym.zig" });
+    _ = try g.addNode(.{ .id = "sec", .kind = .section, .title = "sec", .source_path = "sec.zig" });
+    _ = try g.addNode(.{ .id = "mod", .kind = .module, .title = "mod", .source_path = "mod.zig" });
+    _ = try g.addNode(.{ .id = "note", .kind = .note, .title = "note", .source_path = "note.zig" });
+    try g.addEdge(0, 4, .example_of, 1.0, "");
+    try g.addEdge(1, 5, .example_of, 1.0, "");
+    try g.addEdge(2, 6, .example_of, 1.0, "");
+    try g.addEdge(3, 7, .example_of, 1.0, "");
+    try g.validate();
+    try testing.expectEqual(@as(usize, 0), g.issues.items.len);
 }
 
 test "sortedEdges orders by src, kind, dst, evidence" {
