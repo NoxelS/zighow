@@ -15,6 +15,7 @@ const test_sources = [_][]const u8{
     "src/zigscan/modules.zig",
     "src/graph.zig",
     "src/index.zig",
+    "src/zhg.zig",
 };
 
 pub fn build(b: *std.Build) void {
@@ -55,8 +56,9 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    // `src/langref.zig`, `src/grammar.zig`, and `src/guidance.zig` (which
-    // reaches `langref.zig`) import `html` and `corpus` by name;
+    // `src/langref.zig`, `src/grammar.zig`, `src/guidance.zig` (which
+    // reaches `langref.zig`), and `src/zhg.zig` (which reaches
+    // `grammar.zig`) import `html` and `corpus` by name;
     // `src/zigscan/` modules import `corpus` and `build_options` by name,
     // because relative imports would leave the subdirectory module's root;
     // `src/stdlib.zig` reaches the whole extraction stack and needs every
@@ -84,7 +86,8 @@ pub fn build(b: *std.Build) void {
                 stdlib_imports[0..]
             else if (std.mem.eql(u8, source, "src/langref.zig") or
             std.mem.eql(u8, source, "src/grammar.zig") or
-            std.mem.eql(u8, source, "src/guidance.zig"))
+            std.mem.eql(u8, source, "src/guidance.zig") or
+            std.mem.eql(u8, source, "src/zhg.zig"))
                 prose_imports[0..]
             else
                 imports[0..];

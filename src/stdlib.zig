@@ -42,18 +42,10 @@ const builtins = @import("builtins.zig");
 const guidance_mod = @import("guidance.zig");
 const concepts_mod = @import("concepts.zig");
 
-/// Counters for one assembly run. `declarations` counts every AST
-/// declaration the scan saw (the census total); declarations absorbed into
-/// module nodes or skipped as duplicate ids are still counted here and
-/// surfaced through diagnostics.
-pub const BuildStats = struct {
-    nodes: usize,
-    edges: usize,
-    declarations: usize,
-    examples: usize,
-    exclusions: usize,
-    unresolved: usize,
-};
+/// Counters for one assembly run. Defined in `stats.zig` so the serializer
+/// can name the type without importing the extraction stack; re-exported
+/// here so `stdlib.BuildStats` stays the public name.
+pub const BuildStats = @import("stats.zig").BuildStats;
 
 /// A non-fatal assembly observation. `message` is always owned; `path` and
 /// `line` locate it in the corpus when they exist.

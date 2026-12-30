@@ -299,8 +299,9 @@ pub const Graph = struct {
     /// for deterministic output. The copy is shallow: `evidence` slices
     /// still point into graph-owned memory and stay valid until `deinit`.
     /// The caller owns the returned slice and must free it with
-    /// `allocator`.
-    pub fn sortedEdges(self: *Graph) ![]Edge {
+    /// `allocator`. Takes a `*const` graph so read-only consumers such as
+    /// the serializer and the JSONL export can use it.
+    pub fn sortedEdges(self: *const Graph) ![]Edge {
         const sorted = try self.allocator.alloc(Edge, self.edges.items.len);
         @memcpy(sorted, self.edges.items);
         std.mem.sort(Edge, sorted, {}, edgeLessThan);
