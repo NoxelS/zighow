@@ -6,6 +6,7 @@ checksummed `ZHG1` artifact (`.zhg`) that later phases query without a
 compiler, a network connection, or a model.
 
 The artifact format is specified in [FORMAT.md](FORMAT.md).
+The search interface is specified in [SEARCH.md](SEARCH.md).
 
 ## Requirements
 
@@ -25,6 +26,8 @@ $ make graph                                 # build .zig-cache/knowledge.zhg
 $ ./zig-out/bin/zighow build --corpus vendor/zig-0.17.1 --out knowledge.zhg
 $ ./zig-out/bin/zighow inspect knowledge.zhg
 $ ./zig-out/bin/zighow export knowledge.zhg  # JSON Lines
+$ ./zig-out/bin/zighow search "growable array" --limit 3
+$ ./zig-out/bin/zighow explain lang:Optionals
 ```
 
 `zighow build` options: `--corpus DIR` (default `vendor/zig-0.17.1`),
@@ -41,6 +44,8 @@ artifact and prints counts; `export` writes it as JSON Lines.
 | `make test` | Run unit and corpus tests (`FILTER=<substring>` isolates one test) |
 | `make fmt` / `make fmt-check` | Format / check-format the Zig sources |
 | `make graph` | Build `knowledge.zhg` from the vendored corpus (`CORPUS`, `OUT` overridable) |
+| `make eval` | Run the golden search set (top-1 ≥60%, top-5 ≥85%) |
+| `make search-eval` | Run the CLI search regression checks against the real artifact |
 | `make verify` | `fmt-check`, `test`, `tests/determinism.sh`, `tests/offline.sh` |
 | `make clean` | Remove `.zig-cache` and `zig-out` |
 
@@ -124,17 +129,39 @@ Both dependencies are vendored; nothing is fetched while building or running.
   `path` dependency `.html = .{ .path = "vendor/zhtml" }`; the trimmed tree
   and its content digest are recorded in `vendor/zhtml/NOTICE`.
 
-## Phase 2 query plan
+## Search the graph (Phase 2)
 
-Phase 2 reads the artifact — never the corpus — and answers searches with
-BM25F: the index section carries per-field term frequencies, document and
-field lengths, and the average length, so a query scores each field with its
-wire-contract weights (title 3.0, qualified_name 2.5, alias 2.0, summary
-1.5, body 1.0, code 1.2) and normalizes per field. The CSR adjacency and the
-sorted edge order support neighborhood expansion (`contains`, `references`,
-`calls`, ...) around a hit. The JSONL export is the human-facing debug view
-of the same data. Because `zhg.decode` works from a byte slice, the artifact
-can be embedded in a generated module and queried with no file I/O at all.
+Phase 2 adds five read-only commands that answer questions from the existing
+`ZHG1` artifact — never the corpus, never the network, never a model:
+
+```console
+$ ./zig-out/bin/zighow search "growable array of u32"
+$ ./zig-out/bin/zighow search std.ArrayList --mode exact
+$ ./zig-out/bin/zighow search "growable array" --json
+$ ./zig-out/bin/zighow explain lang:Optionals
+$ ./zig-out/bin/zighow neighbors std.ArrayList
+$ ./zig-out/bin/zighow path std.ArrayList builtin:type
+$ ./zig-out/bin/zighow examples "read a file" --limit 5
+```
+
+Exact identifiers, aliases, and titles resolve first and outrank fuzzy text;
+everything else is BM25F over the index's per-field postings (`k1 = 1.2`,
+`b = 0.75`, field weights title 3.0, qualified_name 2.5, alias 2.0, summary
+1.5, body 1.0, code 1.2) with explainable exact, phrase, coverage,
+document-prior, and query-class routing boosts. Example hits collapse into their
+owner in the main list (shown as `examples: N` / `representative: ...`), and
+`--mode exact --expand` still returns the exact target followed by its bounded
+one-hop context. `--json` emits a stable envelope for agents;
+`--explain` prints the score components. `make eval` runs the 60-case golden
+set (the gate is 60% top-1 / 85% top-5; the current frozen build is below both,
+see [SEARCH.md](SEARCH.md#ranking-quality-on-the-golden-set)) and
+`make search-eval` runs the CLI regression checks against
+`.zig-cache/knowledge.zhg`. `tests/search-eval.sh` builds the binary only when it
+is missing, so run `make build` first after changing `src/search/`.
+
+Query classes, the exact scoring formula with final constants, JSON schemas,
+exit codes, measured performance, and limitations are documented in
+[SEARCH.md](SEARCH.md).
 
 ## Layout
 
@@ -147,7 +174,10 @@ can be embedded in a generated module and queried with no file I/O at all.
 | `src/zigscan/`, `src/stdlib.zig` | Zig source scanning and stdlib extraction |
 | `src/graph.zig`, `src/index.zig` | Typed graph assembly and the BM25 index |
 | `src/zhg.zig`, `src/report.zig`, `src/pipeline.zig` | ZHG1 serializer, reports, build pipeline |
+| `src/search/` | Phase 2 query parsing, BM25F scoring, graph views, rendering |
+| `src/eval.zig` | Golden-set evaluation binary (`zighow-eval`) |
+| [SEARCH.md](SEARCH.md) | Search contract: query classes, formula, JSON, limits |
 | `vendor/zig-0.17.1/` | Pinned Zig 0.17.1 documentation corpus |
 | `vendor/zhtml/` | Pinned upstream HTML parser, MIT |
-| `tests/` | Fixture corpora and the determinism/offline verification scripts |
+| `tests/` | Fixture corpora, golden search set, and verification scripts |
 | `scripts/update-corpus.sh` | Development-only corpus refresher; never used by the build |
