@@ -1,0 +1,71 @@
+zhtml — HTML parser + CSS selector engine for Zig
+=================================================
+
+Upstream package identity, as declared by `vendor/zhtml/build.zig.zon`:
+
+  package name:  .html
+  module name:   html
+  version:       0.1.0
+  zig required:  0.17.0 or newer
+  license:       MIT (the upstream LICENSE is kept verbatim in this directory)
+
+`zighow` consumes this package only as a library, through the `path`
+dependency `.html = .{ .path = "vendor/zhtml" }` in `build.zig.zon`, and
+imports it as the `html` module. Nothing is fetched at build or run time.
+
+## What is vendored
+
+This is the upstream tree trimmed to the module payload. `src/`, `root.zig`,
+`LICENSE`, and `DOCUMENTATION.md` are byte-for-byte upstream, and so are the
+two generated entity tables that the decoder compiles in.
+
+Upstream files retained, pinned by content (26 files):
+
+  LICENSE
+  DOCUMENTATION.md
+  root.zig
+  src/                                                            (21 files)
+  bench/entity_lookup/generated/named_entities.zig
+  bench/entity_lookup/generated/named_entities_gperf.zig
+
+  digest: 91f71a64ba40e1612f1ead074df00624121d8c5cbdd821cf294b45780dd7dce3
+
+The digest is sha256 over the records `relative-path NUL size NUL file-sha256
+LF`, fed in byte order of the relative paths. Any change to a retained file
+changes the digest; the value is recorded here so a refresh can be reviewed as
+a deliberate act instead of an accident.
+
+`build.zig`, `build.zig.zon`, and this NOTICE are ours, not upstream.
+
+## Why two generated tables stay
+
+They are module behavior, not benchmark fixtures. The import chain is:
+
+  src/html/entities.zig
+    -> @import("../../bench/entity_lookup/generated/named_entities.zig")
+       -> @import("named_entities_gperf.zig")   (WHATWG named-entity lookup)
+
+`bench/entity_lookup/generated/named_entities_gperf.zig` is the 77k-line gperf
+table that decodes named entities (`&nbsp;`, `&NotEqual;`, ...) for
+`EntityDecoding.minimal/common/full`. Deleting it breaks compilation of the
+`html` module; replacing it changes entity decoding. Both would weaken the
+module, so both files stay. Every other file under `bench/` is a harness
+(conformance cases, external runner sources, size experiments, the generator,
+and the `.c`/`.gperf` source artifacts of the same table) and is gone.
+
+## What was dropped, and why
+
+  .github/       CI configuration, not needed by a vendored dependency
+  bench/         benchmark + conformance harness (except the two tables above)
+  examples/      example programs, not needed by the module
+  tools/         benchmark/tooling executables and scripts
+  README.md, CONTRIBUTING.md, SECURITY.md
+                 project and contribution docs, not needed by the module
+
+`build.zig` is a minimal hand-written substitute for the upstream build
+script: it declares the `html` module and its `config` option module, and keeps
+the upstream `-Dintlen` option (`.u16|.u32|.u64|.usize`, default `.u32`) that
+`src/common.zig` reads. Upstream's examples, benchmark, tools, docs-check, and
+conformance steps are dropped because a consumer of the module never runs them.
+`build.zig.zon` keeps the upstream name, version, fingerprint, and
+`minimum_zig_version`, with `.paths` narrowed to what is vendored.

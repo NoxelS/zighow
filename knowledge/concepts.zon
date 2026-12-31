@@ -1,0 +1,34 @@
+.{
+    .concepts = .{
+        .{
+            .name = "interface",
+            .summary = "Zig has no interface keyword; structural dispatch is built from tagged unions, unions, and comptime-known type parameters.",
+            .targets = .{ "lang:Tagged-union", "lang:union" },
+        },
+        .{
+            .name = "exception",
+            .summary = "Errors are values: error sets, try, catch, and errdefer propagate and handle failures explicitly.",
+            .targets = .{ "lang:Errors", "lang:try", "lang:catch", "lang:errdefer", "lang:Error-Set-Type" },
+        },
+        .{
+            .name = "null",
+            .summary = "Optionals represent the absence of a value; null is the empty optional, not a universal null.",
+            .targets = .{ "lang:Optionals", "lang:null" },
+        },
+        .{
+            .name = "generics",
+            .summary = "Generics are comptime: functions and data structures specialize on comptime type parameters.",
+            .targets = .{ "lang:Compile-Time-Parameters", "lang:Generic-Data-Structures" },
+        },
+        .{
+            .name = "macro",
+            .summary = "Zig has no macro system; comptime code, inline-for, and compile-time expressions play the role.",
+            .targets = .{ "lang:comptime", "lang:inline-for", "lang:Compile-Time-Expressions" },
+        },
+        .{
+            .name = "RAII",
+            .summary = "Resource acquisition is initialization: defer and errdefer release resources on scope exit.",
+            .targets = .{ "lang:defer", "lang:errdefer" },
+        },
+    },
+}
