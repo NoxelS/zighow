@@ -1,0 +1,83 @@
+# zighow search golden set (Phase 2, Task 6 Step 1)
+# Format: query<TAB>expected-id[,expected-id...]
+# Each expected id is a canonical node id from the knowledge artifact; every
+# id below was verified to exist as a node id in .zig-cache/knowledge.jsonl
+# (see .superpowers/sdd/2026-12-31-zighow-phase2/golden-report.md).
+# '#' starts a comment line; blank lines are ignored.
+#
+# Revised (task-11): every row must be *lexically reachable*, i.e. at least one
+# expected id must share a token with the query under the Phase 1 tokenizer.
+# Four queries the graph cannot answer lexically were moved to the appendix of
+# golden-report.md ("lexically unreachable, excluded from the denominator").
+#
+# --- Plan quality bar (docs/superpowers/plans/2026-12-31-zighow-phase2-search.md) ---
+growable array of u32	std.ArrayList
+how do I read a file	std.Io.Dir.openFile,std.Io.File
+null safety	lang:Optionals
+error union	lang:Error-Union-Type,lang:Errors
+@intCast	builtin:@intCast
+hash map with string keys	std.hash_map.StringHashMap
+cleanup on scope exit	lang:defer
+atomic compare exchange	builtin:@cmpxchgWeak,builtin:@cmpxchgStrong,lang:cmpxchgWeak,lang:cmpxchgStrong
+arena allocator	std.heap.ArenaAllocator
+format a string	std.fmt,std.mem.print,std.mem.Allocator.print
+#
+# --- Zig-naive intents ---
+how to iterate over an array	lang:for,lang:Arrays,example:lang:for:313
+sort a list of integers	std.mem.sort,std.sort.block
+write a unit test	lang:Zig-Test,std.testing
+parse json into a struct	std.json,std.json.parseFromSlice
+make an http request	std.http.Client,std.http.Client.fetch
+spawn a thread	std.Thread.spawn,std.Thread
+what are generics	concept:generics,lang:Generic-Data-Structures
+allocate memory on the heap	lang:Choosing-an-Allocator,lang:Memory
+print to the console	std.debug.print
+convert a string to an integer	std.fmt.parseInt
+generate a random number	std.Random.int,std.Random
+read command line arguments	std.process.Args,std.process.Args.iterate
+sleep for a millisecond	std.Io.sleep
+split a string on a comma	std.mem.splitScalar
+compare two strings for equality	std.mem.eql
+fixed size array of ten items	lang:Arrays,example:lang:Arrays:142
+create a struct with fields	lang:Struct
+read a whole file into memory	std.Io.Dir.readFileAlloc
+check whether a file exists	std.Io.Dir.access,std.Io.Dir.statFile
+how do pointers work	lang:Pointers
+#
+# --- Exact syntax ---
+@import	builtin:@import
+@sizeOf	builtin:@sizeOf
+@ptrCast	builtin:@ptrCast
+@TypeOf	builtin:@TypeOf
+@embedFile	builtin:@embedFile
+@atomicLoad	builtin:@atomicLoad
+@byteSwap	builtin:@byteSwap
+@typeInfo	builtin:@typeInfo
+errdefer	lang:errdefer
+try	lang:try
+catch	lang:catch
+tagged union	lang:Tagged-union
+packed struct	lang:packed-struct
+comptime	lang:comptime
+optional type	lang:Optional-Type
+std.ArrayList	std.ArrayList
+std.StringHashMap	std.hash_map.StringHashMap
+#
+# --- stdlib API intents ---
+format into an allocated string	std.fmt.allocPrint,std.mem.Allocator.print
+get the current working directory	std.Io.Dir.cwd
+generic hash map keyed by type	std.hash_map.HashMap
+atomics	lang:Atomics
+thread local storage	lang:Thread-Local-Variables
+#
+# --- Grammar production lookups ---
+if statement grammar	grammar:IfStatement
+while loop grammar	grammar:WhileStatement
+switch prong grammar	grammar:SwitchProng
+#
+# --- Graph concepts ---
+RAII resource cleanup	concept:RAII
+what is null	concept:null
+interfaces in zig	concept:interface
+macros in zig	concept:macro
+exceptions as errors	concept:exception
