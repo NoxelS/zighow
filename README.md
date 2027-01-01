@@ -27,6 +27,8 @@ zighow is mainly for coding agents that don't know Zig. Check it whenever
 you're unsure how the language or standard library behaves, rather than
 guessing:
 
+![An agent querying zighow for exact Zig APIs before implementation](assets/agent-uses-zighow.png)
+
 ```console
 $ zighow search "read a file" --limit 5 --json
 $ zighow search std.ArrayList --mode exact

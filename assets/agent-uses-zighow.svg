@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">Let your agent read the Zig language reference efficiently</title>
+  <desc id="desc">The agent asks zighow for exact APIs and implements from the returned signatures and examples.</desc>
+
+  <rect width="1280" height="720" fill="#ffffff"/>
+
+  <!-- title -->
+  <text x="100" y="95" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="48" font-weight="700" fill="#141414">Let your agent read the Zig</text>
+  <text x="100" y="153" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="48" font-weight="700" fill="#141414">language reference efficiently.</text>
+
+  <!-- step 1 -->
+  <text x="100" y="252" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#b23a1d">01</text>
+  <text x="156" y="249" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#141414">Agent needs to implement</text>
+  <text x="156" y="280" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#141414">A word-frequency counter using std.StringHashMap.</text>
+
+  <!-- step 2 -->
+  <text x="100" y="332" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#b23a1d">02</text>
+  <text x="156" y="329" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#141414">Agent asks zighow for the exact API</text>
+
+  <text x="156" y="364" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#b23a1d">$</text>
+  <text x="176" y="364" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#141414">./zighow search "StringHashMap" --limit 8</text>
+
+  <text x="156" y="396" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#b23a1d">$</text>
+  <text x="176" y="396" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#141414">./zighow explain std.process.Init</text>
+
+  <text x="156" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#b23a1d">$</text>
+  <text x="176" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#141414">./zighow explain std.hash_map.StringHashMap</text>
+
+  <text x="156" y="460" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#b23a1d">$</text>
+  <text x="176" y="460" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#141414">./zighow search "readFileAlloc" --mode exact</text>
+
+  <text x="156" y="492" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#b23a1d">$</text>
+  <text x="176" y="492" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#141414">./zighow explain std.mem.tokenizeAny</text>
+
+  <!-- step 3 -->
+  <text x="100" y="556" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#b23a1d">03</text>
+  <text x="156" y="553" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#141414">zighow returns the exact implementation</text>
+  <text x="156" y="584" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#525252">signature / source span / docs / examples</text>
+
+  <!-- step 4 -->
+  <text x="100" y="644" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#b23a1d">04</text>
+  <text x="156" y="641" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#141414">Agent implements against the result</text>
+</svg>
