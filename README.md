@@ -1,19 +1,14 @@
 # zighow
 
-**You know what you want to do. What does Zig call it?**
+**zighow packs the Zig language reference and standard library into a knowledge
+graph that coding agents can search quickly and efficiently offline.**
 
-zighow lets you and your coding agent search the Zig language reference and
-standard library offline. Describe a task in plain English. Get the signature
-and source location in your terminal, or use `--json` for structured results.
+Even if your agent barely knows Zig, it can describe a task in plain English
+and look up the relevant signatures, examples, and source locations. It skips
+slow web searches and keeps its context window clear of entire documentation
+pages.
 
 ![Running zighow search "hash map with string keys" --limit 1 finds pub fn StringHashMap(comptime V: type) type at std/hash_map.zig:64.](assets/lookup.svg)
-
-Writing a word counter? `StringHashMap` already knows the keys are strings.
-You only need to choose a type for the count, `V` in the signature above.
-
-```zig
-const WordCounts = std.StringHashMap(usize);
-```
 
 [Try it](#try-it) · [Give it to your agent](#give-it-to-your-agent)
 
