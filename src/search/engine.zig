@@ -559,7 +559,7 @@ pub fn search(self: *Engine, raw: []const u8, opts: query.SearchOptions) !Search
     // `.exact` returns only the resolved target (zero or one hit) and never
     // falls back to BM25. `--expand` is honoured in this mode too: the result is
     // still the exact target first, followed by its bounded one-hop context
-    // (or nothing when nothing resolved). SEARCH.md documents this choice.
+    // (or nothing when nothing resolved).
     if (opts.mode == .exact) {
         if (exact_node) |idx| {
             const snippet = try makeSnippet(allocator, parsed.terms, &self.decoded.graph.nodes.items[idx]);

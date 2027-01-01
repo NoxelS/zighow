@@ -15,7 +15,7 @@ You only need to choose a type for the count, `V` in the signature above.
 const WordCounts = std.StringHashMap(usize);
 ```
 
-[Try it](#try-it) · [Give it to your agent](#give-it-to-your-agent) · [Search reference](SEARCH.md)
+[Try it](#try-it) · [Give it to your agent](#give-it-to-your-agent)
 
 ## Try it
 
@@ -109,8 +109,7 @@ The index is checksummed and reproducible. It reflects the bundled Zig
 snapshot, even if you switch compilers. To check the snapshot and index statistics,
 run `./zig-out/bin/zighow inspect .zig-cache/knowledge.zhg`.
 
-[SEARCH.md](SEARCH.md) covers filters, ranking, JSON output, and exit codes.
-[FORMAT.md](FORMAT.md) documents the binary index. Run `make help` for build
+Run `make help` for build
 targets, `make eval` to measure search quality, or `make verify` for formatting,
 tests, reproducibility, and offline checks.
 
