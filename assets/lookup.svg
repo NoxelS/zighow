@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="280" viewBox="0 0 1120 280" role="img" aria-labelledby="title description">
+  <title id="title">Looking up a Zig hash map with string keys</title>
+  <desc id="description">An excerpt from zighow search shows StringHashMap, its signature and source line. A small robot reads a manual.</desc>
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.3" fill="#334047"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset="60%" stop-color="#11171d"/>
+      <stop offset="100%" stop-color="#11171d" stop-opacity="0"/>
+    </linearGradient>
+    <path id="spark" d="M-2-10h4v8h8v4H2v8h-4V2h-8v-4h8z"/>
+  </defs>
+  <rect width="1120" height="280" rx="14" fill="#11171d"/>
+  <rect width="1120" height="280" rx="14" fill="url(#grid)"/>
+  <rect width="1120" height="280" rx="14" fill="url(#fade)"/>
+
+  <!-- First four lines of the result, with syntax highlighting. -->
+  <g font-family="ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="23" fill="#eef4f7">
+    <text x="36" y="62"><tspan fill="#ffb448" font-weight="bold">$</tspan> zighow search <tspan fill="#89e7c7">"hash map with string keys"</tspan> --limit 1</text>
+    <text x="36" y="122" xml:space="preserve"><tspan font-weight="bold" fill="#ffb448">std.hash_map.StringHashMap</tspan><tspan fill="#a2b1bf">  (symbol)  score 19.209</tspan></text>
+    <text x="64" y="159"><tspan fill="#c6afff">pub fn</tspan> StringHashMap(<tspan fill="#c6afff">comptime</tspan> V: <tspan fill="#86cafa">type</tspan>) <tspan fill="#86cafa">type</tspan></text>
+    <text x="64" y="196" fill="#a2b1bf">std/hash_map.zig:64</text>
+    <text x="64" y="233" fill="#89e7c7">"Builtin hashmap for strings as keys."</text>
+  </g>
+
+  <!-- A reader, drawn on a 5 px grid. -->
+  <g transform="translate(815 20) scale(5)" shape-rendering="crispEdges">
+    <path fill="#28343e" d="M3 43h45v2H3zM8 45h35v1H8z"/>
+    <!-- Antenna and shell -->
+    <path fill="#d2812e" d="M24 4h2v6h-2z"/>
+    <path fill="#ffb448" d="M23 1h4v4h-4zM13 8h24v2h3v3h2v16H8V13h2v-3h3z"/>
+    <path fill="#ffe5a0" d="M23 1h3v1h-2v1h-1zM13 8h23v1H13zM10 10h3v2h-3zM8 13h2v10H8z"/>
+    <path fill="#da772b" d="M40 13h2v16H8v-4h2v2h30zM37 10h3v2h-3z"/>
+    <path fill="#ef9132" d="M5 16h3v9H5zM42 16h3v9h-3z"/>
+    <path fill="#ffca59" d="M5 16h3v2H5zM42 16h3v2h-3z"/>
+    <!-- Visor -->
+    <path fill="#17212c" d="M14 13h22v2h2v10h-2v2H14v-2h-2V15h2z"/>
+    <path fill="#35414b" d="M14 13h22v1H14zM12 15h2v3h-2z"/>
+    <path fill="#8dffdf" d="M18 18h3v5h-3zM29 18h3v5h-3z"/>
+    <path fill="#fff" d="M18 18h2v2h-2zM29 18h2v2h-2z"/>
+    <!-- Open reference manual -->
+    <path fill="#11171d" d="M5 25h10v1h5v1h4v1h2v-1h4v-1h5v-1h10v16H5z"/>
+    <path fill="#fff0cb" d="M7 26h8v1h5v1h4v1h2v-1h4v-1h5v-1h8v12H7z"/>
+    <path fill="#46bfa6" d="M5 28h9v1h5v1h4v1h4v-1h4v-1h5v-1h9v13h-9v1h-5v1h-4v1h-4v-1h-4v-1h-5v-1H5z"/>
+    <path fill="#237e79" d="M5 30h9v1h5v1h4v11h-4v-1h-5v-1H5zM24 32h2v12h-2z"/>
+    <path fill="#309993" d="M27 32h4v-1h5v-1h9v11h-9v1h-5v1h-4z"/>
+    <path fill="#ffae46" d="M33 28h3v8l-1.5-1.5L33 36z"/>
+    <!-- Hands -->
+    <path fill="#11171d" d="M2 32h8v8H2zM40 32h8v8h-8z"/>
+    <path fill="#ffb448" d="M2 33h6v1h1v4H8v1H2zM42 33h6v6h-6v-1h-1v-4h1z"/>
+    <path fill="#ffe5a0" d="M2 33h5v1H2zM43 33h5v1h-5z"/>
+  </g>
+  <g fill="#ffb448">
+    <use href="#spark" x="818" y="82"/>
+    <use href="#spark" x="1052" y="53"/>
+    <use href="#spark" transform="translate(796 178) scale(.6)" fill="#89e7c7"/>
+    <use href="#spark" x="1083" y="154" fill="#89e7c7"/>
+  </g>
+</svg>
