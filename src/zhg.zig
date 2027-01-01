@@ -60,7 +60,7 @@
 //! before exposing any data.
 
 const std = @import("std");
-const graph = @import("graph.zig");
+const graph_mod = @import("graph.zig");
 const index_mod = @import("index.zig");
 const grammar_mod = @import("grammar.zig");
 const corpus = @import("corpus");
@@ -77,6 +77,12 @@ pub const magic = "ZHG1";
 pub const format_version: u16 = 1;
 /// Reserved header flags; nothing is set in Phase 1.
 pub const flags: u32 = 0;
+
+// Re-exports for modules rooted outside `src/` that cannot relative-import
+// `index.zig`/`graph.zig` (e.g. `src/search/`, which is its own module root in
+// the test build). They expose the same type identities the wire format uses.
+pub const index = index_mod;
+pub const graph = graph_mod;
 /// SHA-256 digest length stored in the footer.
 pub const sha256_len: usize = std.crypto.hash.sha2.Sha256.digest_length;
 /// Footer size: the covered payload length (u64) followed by the digest.
@@ -132,7 +138,7 @@ pub const Error = error{
 /// `Manifest` into this shape; the serializer itself owns nothing and
 /// borrows every input.
 pub const Artifact = struct {
-    graph: *const graph.Graph,
+    graph: *const graph_mod.Graph,
     index: *const index_mod.Index,
     productions: []const grammar_mod.Production,
     stats: stats_mod.BuildStats,
@@ -151,10 +157,10 @@ pub const Header = struct {
 /// A fully decoded artifact. Owns everything it exposes; free with
 /// `deinit`. The graph is rebuilt through `Graph.addNode`/`addEdge`, so all
 /// insertion-time invariants are re-enforced, and `validate` has been run
-/// so `graph.issues` reflects the decoded content.
+/// so `graph_mod.issues` reflects the decoded content.
 pub const Decoded = struct {
     allocator: std.mem.Allocator,
-    graph: graph.Graph,
+    graph: graph_mod.Graph,
     index: index_mod.Index,
     productions: []grammar_mod.Production,
     stats: stats_mod.BuildStats,
@@ -349,7 +355,7 @@ pub fn encode(allocator: std.mem.Allocator, artifact: *const Artifact) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-fn encodeNodes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), table: *StringTable, g: *const graph.Graph) !void {
+fn encodeNodes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), table: *StringTable, g: *const graph_mod.Graph) !void {
     try writeU32LE(allocator, buf, try castU32(g.nodes.items.len));
     for (g.nodes.items) |node| {
         try writeU32LE(allocator, buf, try table.intern(node.id));
@@ -377,7 +383,7 @@ fn encodeEdges(
     edges_buf: *std.ArrayList(u8),
     adjacency_buf: *std.ArrayList(u8),
     table: *StringTable,
-    g: *const graph.Graph,
+    g: *const graph_mod.Graph,
 ) !void {
     const sorted = try g.sortedEdges();
     defer allocator.free(sorted);
@@ -665,7 +671,7 @@ const Reader = struct {
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
     const dir = try parseDirectory(bytes);
 
-    var g = graph.Graph.init(allocator);
+    var g = graph_mod.Graph.init(allocator);
     errdefer g.deinit();
 
     const strings = try decodeStrings(allocator, sectionBytes(bytes, dir, .strings));
@@ -676,8 +682,8 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
     try decodeEdges(sectionBytes(bytes, dir, .edges), strings, &g);
     try decodeAdjacency(sectionBytes(bytes, dir, .adjacency), &g);
 
-    var index = try decodeIndex(allocator, sectionBytes(bytes, dir, .index), strings, g.nodes.items.len);
-    errdefer index.deinit(allocator);
+    var decoded_index = try decodeIndex(allocator, sectionBytes(bytes, dir, .index), strings, g.nodes.items.len);
+    errdefer decoded_index.deinit(allocator);
 
     const productions = try decodeGrammar(allocator, sectionBytes(bytes, dir, .grammar), strings);
     errdefer grammar_mod.free(allocator, productions);
@@ -695,7 +701,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
     return .{
         .allocator = allocator,
         .graph = g,
-        .index = index,
+        .index = decoded_index,
         .productions = productions,
         .stats = meta.stats,
         .manifest = meta.manifest,
@@ -715,12 +721,12 @@ fn decodeStrings(allocator: std.mem.Allocator, section: []const u8) ![][]const u
     return strings;
 }
 
-fn decodeNodes(allocator: std.mem.Allocator, section: []const u8, strings: [][]const u8, g: *graph.Graph) !void {
+fn decodeNodes(allocator: std.mem.Allocator, section: []const u8, strings: [][]const u8, g: *graph_mod.Graph) !void {
     var r = Reader{ .bytes = section };
     const count = try r.readCount(min_node_record_len);
     for (0..count) |_| {
         const id = try r.readString(strings);
-        const kind = try r.readTag(@typeInfo(graph.NodeKind).@"enum".field_names.len);
+        const kind = try r.readTag(@typeInfo(graph_mod.NodeKind).@"enum".field_names.len);
         const title = try r.readString(strings);
         const qualified_name = try r.readOptionalString(strings);
         const summary = try r.readOptionalString(strings);
@@ -762,7 +768,7 @@ fn decodeNodes(allocator: std.mem.Allocator, section: []const u8, strings: [][]c
     try r.requireEnd();
 }
 
-fn decodeEdges(section: []const u8, strings: [][]const u8, g: *graph.Graph) !void {
+fn decodeEdges(section: []const u8, strings: [][]const u8, g: *graph_mod.Graph) !void {
     var r = Reader{ .bytes = section };
     const node_count = g.nodes.items.len;
     const count = try r.readCount(min_edge_record_len);
@@ -770,7 +776,7 @@ fn decodeEdges(section: []const u8, strings: [][]const u8, g: *graph.Graph) !voi
         const src = try r.readU32();
         const dst = try r.readU32();
         if (src >= node_count or dst >= node_count) return error.InvalidData;
-        const kind = try r.readTag(@typeInfo(graph.EdgeKind).@"enum".field_names.len);
+        const kind = try r.readTag(@typeInfo(graph_mod.EdgeKind).@"enum".field_names.len);
         const weight = try r.readF32();
         const evidence = try r.readString(strings);
         try g.addEdge(src, dst, @fromBackingInt(@intCast(kind)), weight, evidence);
@@ -778,7 +784,7 @@ fn decodeEdges(section: []const u8, strings: [][]const u8, g: *graph.Graph) !voi
     try r.requireEnd();
 }
 
-fn decodeAdjacency(section: []const u8, g: *const graph.Graph) !void {
+fn decodeAdjacency(section: []const u8, g: *const graph_mod.Graph) !void {
     const allocator = g.allocator;
     const node_count = std.math.cast(u32, g.nodes.items.len) orelse return error.Overflow;
     const edge_count = std.math.cast(u32, g.edges.items.len) orelse return error.Overflow;
@@ -1068,7 +1074,7 @@ const testing = std.testing;
 
 const Fixture = struct {
     allocator: std.mem.Allocator,
-    graph: graph.Graph,
+    graph: graph_mod.Graph,
     index: index_mod.Index,
     index_built: bool = false,
     productions: []grammar_mod.Production = &.{},
@@ -1096,7 +1102,7 @@ const Fixture = struct {
     fn init(allocator: std.mem.Allocator) !Fixture {
         var self = Fixture{
             .allocator = allocator,
-            .graph = graph.Graph.init(allocator),
+            .graph = graph_mod.Graph.init(allocator),
             .index = .{ .terms = &.{}, .doc_lengths = &.{}, .field_lengths = &.{}, .doc_count = 0, .avg_length = 0.0 },
         };
         errdefer self.deinit();
@@ -1395,7 +1401,7 @@ test "zhg corrupt checksum is rejected" {
 }
 
 test "zhg empty artifact round trips" {
-    var g = graph.Graph.init(testing.allocator);
+    var g = graph_mod.Graph.init(testing.allocator);
     defer g.deinit();
     const empty = Artifact{
         .graph = &g,

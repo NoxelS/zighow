@@ -1,16 +1,26 @@
 //! Command-line front end.
 //!
-//! Three commands, all offline: `build` assembles the knowledge graph from
-//! the vendored corpus (see `pipeline.zig`), `inspect` validates a `.zhg`
-//! artifact and prints its census, and `export` writes an artifact as JSON
-//! Lines. Argument problems exit with `exit_usage`; runtime failures print
-//! a message and exit with `exit_failure`.
+//! All offline. Phase 1 commands build, inspect, and export the knowledge
+//! graph. Phase 2 adds five read-only views over a `.zhg` artifact: `search`
+//! ranks nodes for a query, `explain` prints one node's record, `neighbors`
+//! walks the graph in both directions, `path` finds a shortest route between
+//! two nodes, and `examples` searches only example nodes. Argument problems
+//! exit with `exit_usage`; runtime failures (an unreadable or corrupt
+//! artifact, an unknown node) print a message and exit with `exit_failure`.
 
 const std = @import("std");
-const graph = @import("graph.zig");
-const pipeline = @import("pipeline.zig");
-const report = @import("report.zig");
-const zhg = @import("zhg.zig");
+// `cli.zig` reaches the Phase 1 stack through the named `zhg` module: once it
+// imports `search/engine.zig`, that module is part of the same compilation,
+// and a second relative copy of `zhg.zig` would put one file in two modules.
+const zhg = @import("zhg");
+const graph = zhg.graph;
+const index = zhg.index;
+const pipeline = zhg.pipeline;
+const report = zhg.report;
+const query = @import("search/query.zig");
+const engine_mod = @import("search/engine.zig");
+const explore = @import("search/explore.zig");
+const render = @import("search/render.zig");
 
 pub const usage =
     \\Usage: zighow <command> [options]
@@ -22,6 +32,17 @@ pub const usage =
     \\           Validate an artifact and print counts, diagnostics, top modules
     \\  export   [--out PATH] ARTIFACT
     \\           Write an artifact as JSON Lines
+    \\  search   QUERY [--limit N] [--kind KIND[,KIND]] [--module PREFIX]
+    \\           [--mode auto|exact|bm25] [--json] [--explain] [--expand]
+    \\           Search the knowledge graph
+    \\  explain  NODE [--json]
+    \\           Show everything known about one node
+    \\  neighbors NODE [--depth N] [--edge KIND[,KIND]] [--json]
+    \\           List graph neighbours in both directions
+    \\  path     FROM TO [--max-depth N] [--json]
+    \\           Find the shortest graph path between two nodes
+    \\  examples QUERY [--limit N] [--json]
+    \\           Search only example nodes
     \\
     \\Build options:
     \\  --corpus DIR   Corpus directory (default: vendor/zig-0.17.1)
@@ -35,6 +56,17 @@ pub const usage =
     \\
     \\Export options:
     \\  --out PATH     Write the JSONL to PATH instead of stdout
+    \\
+    \\Search options:
+    \\  --artifact PATH  Artifact to read (default: .zig-cache/knowledge.zhg)
+    \\  --limit N        Maximum hits (default: 10, max: 50)
+    \\  --kind LIST      Only these node kinds, comma separated
+    \\  --module PREFIX  Only node ids starting with this prefix
+    \\  --mode MODE      auto, exact, or bm25 (default: auto)
+    \\  --json           Machine-readable output
+    \\  --explain        Append score components and matched fields
+    \\  --expand         Add one-hop graph context as extra hits
+    \\  --color          ANSI colour; off by default, never when NO_COLOR or --json
     \\
     \\Options:
     \\  -h, --help   Print this message and exit
@@ -95,6 +127,36 @@ fn runWith(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     if (std.mem.eql(u8, command, "export")) {
         return runExport(allocator, args[1..], stdout, stderr) catch |err| {
             try stderr.print("zighow: export failed: {s}\n", .{@errorName(err)});
+            return exit_failure;
+        };
+    }
+    if (std.mem.eql(u8, command, "search")) {
+        return runSearch(allocator, args[1..], stdout, stderr) catch |err| {
+            try stderr.print("zighow: search failed: {s}\n", .{@errorName(err)});
+            return exit_failure;
+        };
+    }
+    if (std.mem.eql(u8, command, "explain")) {
+        return runExplain(allocator, args[1..], stdout, stderr) catch |err| {
+            try stderr.print("zighow: explain failed: {s}\n", .{@errorName(err)});
+            return exit_failure;
+        };
+    }
+    if (std.mem.eql(u8, command, "neighbors")) {
+        return runNeighbors(allocator, args[1..], stdout, stderr) catch |err| {
+            try stderr.print("zighow: neighbors failed: {s}\n", .{@errorName(err)});
+            return exit_failure;
+        };
+    }
+    if (std.mem.eql(u8, command, "path")) {
+        return runPath(allocator, args[1..], stdout, stderr) catch |err| {
+            try stderr.print("zighow: path failed: {s}\n", .{@errorName(err)});
+            return exit_failure;
+        };
+    }
+    if (std.mem.eql(u8, command, "examples")) {
+        return runExamples(allocator, args[1..], stdout, stderr) catch |err| {
+            try stderr.print("zighow: examples failed: {s}\n", .{@errorName(err)});
             return exit_failure;
         };
     }
@@ -436,6 +498,555 @@ fn runExport(
         try stdout.print("wrote {s} ({d} bytes)\n", .{ dest, aw.written().len });
     } else {
         try report.writeJsonl(stdout, &decoded.graph);
+    }
+    return exit_success;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 search commands
+// ---------------------------------------------------------------------------
+
+/// The artifact every search command reads when `--artifact` is omitted.
+pub const default_artifact_path = ".zig-cache/knowledge.zhg";
+
+/// The largest `--limit` the search surface honours.
+const max_limit: u32 = 50;
+/// Deeper neighbourhoods stop being useful long before this; the graph views
+/// cap depth so one invocation stays interactive.
+const max_neighbors_depth: u8 = 5;
+const max_path_depth: u8 = 8;
+/// `neighbors` has no `--limit` in the plan; this bounds output.
+const neighbors_output_limit: u32 = 200;
+
+/// Reads and decodes the artifact once. Returns null after printing a
+/// diagnostic when the file is unreadable or not a valid `ZHG1` artifact, so
+/// callers exit with `exit_failure`.
+fn loadEngine(
+    allocator: std.mem.Allocator,
+    artifact_path: []const u8,
+    command: []const u8,
+    stderr: *std.Io.Writer,
+) !?engine_mod.Engine {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, artifact_path, allocator, .unlimited) catch |err| {
+        try stderr.print(
+            "zighow: {s}: cannot read artifact '{s}': {s}\n",
+            .{ command, artifact_path, @errorName(err) },
+        );
+        return null;
+    };
+    defer allocator.free(bytes);
+    _ = zhg.validate(bytes) catch |err| {
+        try stderr.print(
+            "zighow: {s}: invalid artifact '{s}': {s}\n",
+            .{ command, artifact_path, @errorName(err) },
+        );
+        return null;
+    };
+    return engine_mod.init(allocator, bytes) catch |err| {
+        try stderr.print(
+            "zighow: {s}: invalid artifact '{s}': {s}\n",
+            .{ command, artifact_path, @errorName(err) },
+        );
+        return null;
+    };
+}
+
+/// Canonical-id resolution: `resolveExact` (id, alias, exact title) first,
+/// then a raw canonical-id lookup after trimming.
+fn resolveNode(engine: *const engine_mod.Engine, needle: []const u8) ?u32 {
+    if (engine_mod.resolveExact(engine, needle)) |idx| return idx;
+    return engine.decoded.graph.byId(std.mem.trim(u8, needle, " \t\r\n"));
+}
+
+/// Colour is opt-in (`--color`) and suppressed by `--json` and `NO_COLOR`.
+/// The OS is never probed: a non-terminal writer simply gets the default.
+fn colorEnabled(explicit: bool, json: bool) bool {
+    if (json or !explicit) return false;
+    // Any environ lookup memoizes the process environment, including the
+    // NO_COLOR presence bit (the value is irrelevant per no-color.org).
+    const threaded = std.Io.Threaded.global_single_threaded;
+    _ = threaded.environString("TERM");
+    return !threaded.environ.exist.NO_COLOR;
+}
+
+const KindParse = struct {
+    kinds: []const graph.NodeKind,
+};
+
+/// Parses a comma-separated `--kind` value into `buf`. An empty element or an
+/// unknown name returns null after printing the valid names.
+fn parseKindList(
+    buf: []graph.NodeKind,
+    value: []const u8,
+    command: []const u8,
+    stderr: *std.Io.Writer,
+) !?[]const graph.NodeKind {
+    var count: usize = 0;
+    var rest = value;
+    while (true) {
+        const comma = std.mem.indexOfScalar(u8, rest, ',');
+        const item = if (comma) |at| rest[0..at] else rest;
+        if (item.len == 0 or count == buf.len) {
+            try stderr.print("zighow: {s}: invalid --kind '{s}'\n", .{ command, value });
+            return null;
+        }
+        const kind = std.meta.stringToEnum(graph.NodeKind, item) orelse {
+            try stderr.print("zighow: {s}: unknown kind '{s}' (want one of:", .{ command, item });
+            inline for (@typeInfo(graph.NodeKind).@"enum".field_names) |name| {
+                try stderr.print(" {s}", .{name});
+            }
+            try stderr.writeAll(")\n");
+            return null;
+        };
+        buf[count] = kind;
+        count += 1;
+        if (comma == null) break;
+        rest = rest[comma.? + 1 ..];
+    }
+    return buf[0..count];
+}
+
+fn parseEdgeKindList(
+    buf: []graph.EdgeKind,
+    value: []const u8,
+    command: []const u8,
+    stderr: *std.Io.Writer,
+) !?[]const graph.EdgeKind {
+    var count: usize = 0;
+    var rest = value;
+    while (true) {
+        const comma = std.mem.indexOfScalar(u8, rest, ',');
+        const item = if (comma) |at| rest[0..at] else rest;
+        if (item.len == 0 or count == buf.len) {
+            try stderr.print("zighow: {s}: invalid --edge '{s}'\n", .{ command, value });
+            return null;
+        }
+        const kind = std.meta.stringToEnum(graph.EdgeKind, item) orelse {
+            try stderr.print("zighow: {s}: unknown edge kind '{s}' (want one of:", .{ command, item });
+            inline for (@typeInfo(graph.EdgeKind).@"enum".field_names) |name| {
+                try stderr.print(" {s}", .{name});
+            }
+            try stderr.writeAll(")\n");
+            return null;
+        };
+        buf[count] = kind;
+        count += 1;
+        if (comma == null) break;
+        rest = rest[comma.? + 1 ..];
+    }
+    return buf[0..count];
+}
+
+fn parseLimit(value: []const u8, command: []const u8, stderr: *std.Io.Writer) !?u32 {
+    const parsed = std.fmt.parseInt(u32, value, 10) catch {
+        try stderr.print("zighow: {s}: --limit expects a number, got '{s}'\n", .{ command, value });
+        return null;
+    };
+    return @min(parsed, max_limit);
+}
+
+fn runSearch(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var raw: ?[]const u8 = null;
+    var artifact_path: []const u8 = default_artifact_path;
+    var limit: u32 = 10;
+    var mode: query.Mode = .auto;
+    var module_prefix: ?[]const u8 = null;
+    var json = false;
+    var explain = false;
+    var expand = false;
+    var color = false;
+    var kind_buf: [16]graph.NodeKind = undefined;
+    var kinds: []const graph.NodeKind = &.{};
+
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--explain")) {
+            explain = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--expand")) {
+            expand = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--color")) {
+            color = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--limit")) {
+            const value = optionValue(args, &i, arg, "search", stderr) catch return exit_usage;
+            limit = (try parseLimit(value, "search", stderr)) orelse return exit_usage;
+        } else if (std.mem.eql(u8, arg, "--kind")) {
+            const value = optionValue(args, &i, arg, "search", stderr) catch return exit_usage;
+            kinds = (try parseKindList(&kind_buf, value, "search", stderr)) orelse return exit_usage;
+        } else if (std.mem.eql(u8, arg, "--module")) {
+            const value = optionValue(args, &i, arg, "search", stderr) catch return exit_usage;
+            module_prefix = value;
+        } else if (std.mem.eql(u8, arg, "--mode")) {
+            const value = optionValue(args, &i, arg, "search", stderr) catch return exit_usage;
+            mode = std.meta.stringToEnum(query.Mode, value) orelse {
+                try stderr.print("zighow: search: unknown mode '{s}' (want auto, exact, or bm25)\n", .{value});
+                return exit_usage;
+            };
+        } else if (std.mem.eql(u8, arg, "--artifact")) {
+            artifact_path = optionValue(args, &i, arg, "search", stderr) catch return exit_usage;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            try stderr.print("zighow: search: unknown option '{s}'\n\n", .{arg});
+            try stderr.writeAll(usage);
+            return exit_usage;
+        } else {
+            if (raw != null) {
+                try stderr.print("zighow: search: unexpected argument '{s}'\n\n", .{arg});
+                try stderr.writeAll(usage);
+                return exit_usage;
+            }
+            raw = arg;
+            i += 1;
+        }
+    }
+
+    const needle = raw orelse {
+        try stderr.writeAll("zighow: search: a query is required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+
+    var engine = (try loadEngine(allocator, artifact_path, "search", stderr)) orelse return exit_failure;
+    defer engine_mod.deinit(&engine);
+
+    const search_opts: query.SearchOptions = .{
+        .limit = limit,
+        .mode = mode,
+        .filter = .{ .kinds = kinds, .module_prefix = module_prefix },
+        .expand = expand,
+    };
+    var response = engine_mod.search(&engine, needle, search_opts) catch |err| {
+        try stderr.print("zighow: search: {s}\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    defer engine_mod.deinitResponse(&engine, &response);
+
+    if (json) {
+        try render.writeJsonWith(stdout, &engine, &response, .{ .mode = mode });
+    } else if (response.hits.len == 0) {
+        try stdout.writeAll("no results\n");
+    } else {
+        try render.writeHumanWith(stdout, &engine, &response, .{
+            .explain = explain,
+            .color = if (colorEnabled(color, json)) .always else .never,
+        });
+    }
+    return exit_success;
+}
+
+fn runExplain(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var raw: ?[]const u8 = null;
+    var artifact_path: []const u8 = default_artifact_path;
+    var json = false;
+
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--artifact")) {
+            artifact_path = optionValue(args, &i, arg, "explain", stderr) catch return exit_usage;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            try stderr.print("zighow: explain: unknown option '{s}'\n\n", .{arg});
+            try stderr.writeAll(usage);
+            return exit_usage;
+        } else {
+            if (raw != null) {
+                try stderr.print("zighow: explain: unexpected argument '{s}'\n\n", .{arg});
+                try stderr.writeAll(usage);
+                return exit_usage;
+            }
+            raw = arg;
+            i += 1;
+        }
+    }
+
+    const needle = raw orelse {
+        try stderr.writeAll("zighow: explain: a node id is required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+
+    var engine = (try loadEngine(allocator, artifact_path, "explain", stderr)) orelse return exit_failure;
+    defer engine_mod.deinit(&engine);
+
+    const node = resolveNode(&engine, needle) orelse {
+        try stderr.print("zighow: explain: unknown node '{s}'\n", .{needle});
+        return exit_failure;
+    };
+    var explanation = explore.explain(&engine.decoded, allocator, node) catch |err| {
+        try stderr.print("zighow: explain: {s}\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    defer explore.deinitExplanation(&engine.decoded, allocator, &explanation);
+
+    if (json) {
+        try render.writeExplanationJson(stdout, &engine, &explanation);
+    } else {
+        try render.writeExplanationHuman(stdout, &engine, &explanation, .never);
+    }
+    return exit_success;
+}
+
+fn runNeighbors(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var raw: ?[]const u8 = null;
+    var artifact_path: []const u8 = default_artifact_path;
+    var depth: u8 = 1;
+    var json = false;
+    var edge_buf: [18]graph.EdgeKind = undefined;
+    var edge_kinds: []const graph.EdgeKind = &.{};
+
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--depth")) {
+            const value = optionValue(args, &i, arg, "neighbors", stderr) catch return exit_usage;
+            depth = std.fmt.parseInt(u8, value, 10) catch {
+                try stderr.print("zighow: neighbors: --depth expects a number, got '{s}'\n", .{value});
+                return exit_usage;
+            };
+            if (depth == 0 or depth > max_neighbors_depth) {
+                try stderr.print("zighow: neighbors: --depth must be between 1 and {d}\n", .{max_neighbors_depth});
+                return exit_usage;
+            }
+        } else if (std.mem.eql(u8, arg, "--edge")) {
+            const value = optionValue(args, &i, arg, "neighbors", stderr) catch return exit_usage;
+            edge_kinds = (try parseEdgeKindList(&edge_buf, value, "neighbors", stderr)) orelse return exit_usage;
+        } else if (std.mem.eql(u8, arg, "--artifact")) {
+            artifact_path = optionValue(args, &i, arg, "neighbors", stderr) catch return exit_usage;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            try stderr.print("zighow: neighbors: unknown option '{s}'\n\n", .{arg});
+            try stderr.writeAll(usage);
+            return exit_usage;
+        } else {
+            if (raw != null) {
+                try stderr.print("zighow: neighbors: unexpected argument '{s}'\n\n", .{arg});
+                try stderr.writeAll(usage);
+                return exit_usage;
+            }
+            raw = arg;
+            i += 1;
+        }
+    }
+
+    const needle = raw orelse {
+        try stderr.writeAll("zighow: neighbors: a node id is required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+
+    var engine = (try loadEngine(allocator, artifact_path, "neighbors", stderr)) orelse return exit_failure;
+    defer engine_mod.deinit(&engine);
+
+    const node = resolveNode(&engine, needle) orelse {
+        try stderr.print("zighow: neighbors: unknown node '{s}'\n", .{needle});
+        return exit_failure;
+    };
+    const list = explore.neighbors(
+        &engine.decoded,
+        allocator,
+        node,
+        depth,
+        edge_kinds,
+        neighbors_output_limit,
+    ) catch |err| {
+        try stderr.print("zighow: neighbors: {s}\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    defer explore.deinitNeighbors(allocator, list);
+
+    const id = engine_mod.node(&engine, node).id;
+    if (json) {
+        try render.writeNeighborsJson(stdout, &engine, id, list);
+    } else {
+        try render.writeNeighborsHuman(stdout, &engine, id, list, .never);
+    }
+    return exit_success;
+}
+
+fn runPath(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var from_raw: ?[]const u8 = null;
+    var to_raw: ?[]const u8 = null;
+    var artifact_path: []const u8 = default_artifact_path;
+    var max_depth: u8 = 4;
+    var json = false;
+
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--max-depth")) {
+            const value = optionValue(args, &i, arg, "path", stderr) catch return exit_usage;
+            max_depth = std.fmt.parseInt(u8, value, 10) catch {
+                try stderr.print("zighow: path: --max-depth expects a number, got '{s}'\n", .{value});
+                return exit_usage;
+            };
+            if (max_depth == 0 or max_depth > max_path_depth) {
+                try stderr.print("zighow: path: --max-depth must be between 1 and {d}\n", .{max_path_depth});
+                return exit_usage;
+            }
+        } else if (std.mem.eql(u8, arg, "--artifact")) {
+            artifact_path = optionValue(args, &i, arg, "path", stderr) catch return exit_usage;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            try stderr.print("zighow: path: unknown option '{s}'\n\n", .{arg});
+            try stderr.writeAll(usage);
+            return exit_usage;
+        } else {
+            if (from_raw == null) {
+                from_raw = arg;
+            } else if (to_raw == null) {
+                to_raw = arg;
+            } else {
+                try stderr.print("zighow: path: unexpected argument '{s}'\n\n", .{arg});
+                try stderr.writeAll(usage);
+                return exit_usage;
+            }
+            i += 1;
+        }
+    }
+
+    const from_needle = from_raw orelse {
+        try stderr.writeAll("zighow: path: FROM and TO node ids are required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+    const to_needle = to_raw orelse {
+        try stderr.writeAll("zighow: path: FROM and TO node ids are required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+
+    var engine = (try loadEngine(allocator, artifact_path, "path", stderr)) orelse return exit_failure;
+    defer engine_mod.deinit(&engine);
+
+    const from = resolveNode(&engine, from_needle) orelse {
+        try stderr.print("zighow: path: unknown node '{s}'\n", .{from_needle});
+        return exit_failure;
+    };
+    const to = resolveNode(&engine, to_needle) orelse {
+        try stderr.print("zighow: path: unknown node '{s}'\n", .{to_needle});
+        return exit_failure;
+    };
+    var maybe_path = explore.path(&engine.decoded, allocator, from, to, max_depth) catch |err| {
+        try stderr.print("zighow: path: {s}\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    defer if (maybe_path) |*p| explore.deinitPath(allocator, p);
+
+    const from_id = engine_mod.node(&engine, from).id;
+    const to_id = engine_mod.node(&engine, to).id;
+    if (json) {
+        try render.writePathJson(stdout, &engine, from_id, to_id, if (maybe_path) |*p| p else null);
+    } else {
+        try render.writePathHuman(
+            stdout,
+            &engine,
+            from_id,
+            to_id,
+            if (maybe_path) |*p| p else null,
+            max_depth,
+            .never,
+        );
+    }
+    return exit_success;
+}
+
+fn runExamples(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var raw: ?[]const u8 = null;
+    var artifact_path: []const u8 = default_artifact_path;
+    var limit: u32 = 10;
+    var json = false;
+
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--limit")) {
+            const value = optionValue(args, &i, arg, "examples", stderr) catch return exit_usage;
+            limit = (try parseLimit(value, "examples", stderr)) orelse return exit_usage;
+        } else if (std.mem.eql(u8, arg, "--artifact")) {
+            artifact_path = optionValue(args, &i, arg, "examples", stderr) catch return exit_usage;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            try stderr.print("zighow: examples: unknown option '{s}'\n\n", .{arg});
+            try stderr.writeAll(usage);
+            return exit_usage;
+        } else {
+            if (raw != null) {
+                try stderr.print("zighow: examples: unexpected argument '{s}'\n\n", .{arg});
+                try stderr.writeAll(usage);
+                return exit_usage;
+            }
+            raw = arg;
+            i += 1;
+        }
+    }
+
+    const needle = raw orelse {
+        try stderr.writeAll("zighow: examples: a query is required\n\n");
+        try stderr.writeAll(usage);
+        return exit_usage;
+    };
+
+    var engine = (try loadEngine(allocator, artifact_path, "examples", stderr)) orelse return exit_failure;
+    defer engine_mod.deinit(&engine);
+
+    const example_kinds = [_]graph.NodeKind{.example};
+    const search_opts: query.SearchOptions = .{
+        .limit = limit,
+        .mode = .auto,
+        .filter = .{ .kinds = &example_kinds },
+    };
+    var response = engine_mod.search(&engine, needle, search_opts) catch |err| {
+        try stderr.print("zighow: examples: {s}\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    defer engine_mod.deinitResponse(&engine, &response);
+
+    if (json) {
+        try render.writeJsonWith(stdout, &engine, &response, .{ .mode = .auto });
+    } else if (response.hits.len == 0) {
+        try stdout.writeAll("no results\n");
+    } else {
+        try render.writeHuman(stdout, &engine, &response, false);
     }
     return exit_success;
 }
@@ -924,4 +1535,426 @@ test "cli inspect labels graph issues separately from build diagnostics" {
     try testing.expect(std.mem.indexOf(u8, result.stdout, "graph issues:") != null);
     try testing.expect(std.mem.indexOf(u8, result.stdout, "build diagnostics:") != null);
     try testing.expect(std.mem.indexOf(u8, result.stdout, "no grammar block") != null);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 commands. Most cases drive a tiny encoded artifact, so the suite is
+// hermetic and fast; one skippable case checks the real
+// `.zig-cache/knowledge.zhg` ranking and is skipped on a fresh clone that has
+// not built the artifact yet.
+// ---------------------------------------------------------------------------
+
+/// A miniature artifact shaped like the real one: a symbol searchable by
+/// "growable array", a section with a source, one owned example, and edges in
+/// both directions plus one isolated node.
+fn encodeSearchFixture(allocator: std.mem.Allocator) ![]u8 {
+    var g = graph.Graph.init(allocator);
+    defer g.deinit();
+    _ = try g.addNode(.{
+        .id = "std.ArrayList",
+        .kind = .symbol,
+        .title = "ArrayList",
+        .qualified_name = "std.ArrayList",
+        .summary = "A contiguous growable array type.",
+        .signature_text = "pub fn ArrayList(comptime T: type) type",
+        .source_path = "lib/std/array_list.zig",
+        .source_line = 1,
+        .aliases = &.{"std.array_list.ArrayList"},
+    });
+    _ = try g.addNode(.{
+        .id = "lang:Optionals",
+        .kind = .section,
+        .title = "Optionals",
+        .summary = "Null safety through optional types.",
+        .source_path = "doc/langref.html",
+        .source_line = 10,
+    });
+    _ = try g.addNode(.{
+        .id = "example:lang:Optionals:0",
+        .kind = .example,
+        .title = "Optional example",
+        .summary = "Null safety example.",
+        .source_path = "doc/langref.html",
+        .source_line = 20,
+    });
+    _ = try g.addNode(.{
+        .id = "std.ArrayListUnmanaged",
+        .kind = .symbol,
+        .title = "ArrayListUnmanaged",
+        .summary = "Unmanaged variant.",
+        .source_path = "lib/std/array_list.zig",
+        .source_line = 300,
+    });
+    _ = try g.addNode(.{
+        .id = "lang:Isolated",
+        .kind = .note,
+        .title = "Isolated",
+        .summary = "Reachable from nothing.",
+        .source_path = "doc/langref.html",
+        .source_line = 40,
+    });
+    try g.addEdge(0, 1, .member_of, 1.0, "module membership");
+    try g.addEdge(1, 0, .see_also, 0.5, "cross reference");
+    try g.addEdge(2, 1, .example_of, 1.0, "owned example");
+    try g.addEdge(3, 0, .see_also, 0.5, "cross reference");
+
+    var idx = try index.build(allocator, &g);
+    defer idx.deinit(allocator);
+
+    const artifact = zhg.Artifact{
+        .graph = &g,
+        .index = &idx,
+        .productions = &.{},
+        .stats = .{
+            .nodes = 5,
+            .edges = 4,
+            .declarations = 0,
+            .examples = 1,
+            .exclusions = 0,
+            .unresolved = 0,
+        },
+        .manifest = .{
+            .version = "0.17.1",
+            .files = &.{},
+            .counts = .{
+                .headings = 0,
+                .pre_blocks = 0,
+                .grammar_rules = 0,
+                .std_files = 0,
+                .std_bytes = 0,
+            },
+        },
+    };
+    return zhg.encode(allocator, &artifact);
+}
+
+/// Writes the miniature artifact into `dir` and returns its path (owned).
+fn writeSearchFixture(dir: testing.TmpDir) ![]const u8 {
+    const bytes = try encodeSearchFixture(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "fixture.zhg", .data = bytes });
+    return std.fs.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &dir.sub_path, "fixture.zhg" });
+}
+
+/// The real artifact is gitignored, so a fresh clone has none: skip instead of
+/// failing. Same pattern as the engine/explore/eval tests.
+fn requireRealArtifact() !void {
+    std.Io.Dir.cwd().access(testing.io, default_artifact_path, .{ .read = true }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+}
+
+const JsonSource = struct {
+    path: ?[]const u8 = null,
+    line: ?u32 = null,
+    url: ?[]const u8 = null,
+};
+const JsonHit = struct {
+    id: []const u8,
+    kind: []const u8,
+    title: []const u8,
+    score: f32,
+    exact: bool,
+    matched_fields: []const []const u8,
+    source: JsonSource,
+    snippet: []const u8,
+    aliases: []const []const u8,
+};
+const JsonSearch = struct {
+    query: []const u8,
+    class: []const u8,
+    mode: []const u8,
+    total: u32,
+    hits: []JsonHit,
+};
+const JsonHop = struct { from: []const u8, to: []const u8, kind: []const u8 };
+const JsonPath = struct {
+    from: []const u8,
+    to: []const u8,
+    found: bool,
+    hops: []JsonHop,
+};
+
+test "search_cli search paths on a fixture artifact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const artifact = try writeSearchFixture(tmp);
+    defer testing.allocator.free(artifact);
+
+    // Human path: id, score, citation, snippet, "no results" behavior.
+    {
+        const result = try runCli(&.{ "search", "growable array", "--limit", "1", "--artifact", artifact });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "std.ArrayList") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "score") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "lib/std/array_list.zig:1") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "growable array") != null);
+    }
+    {
+        const result = try runCli(&.{
+            "search",
+            "growable array",
+            "--artifact",
+            artifact,
+            "--module",
+            "std.",
+            "--limit",
+            "1",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "std.ArrayList") != null);
+    }
+    // --explain appends score components and matched fields.
+    {
+        const result = try runCli(&.{
+            "search",
+            "growable array",
+            "--artifact",
+            artifact,
+            "--limit",
+            "1",
+            "--explain",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "explain:") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "matched_fields") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "exact") != null);
+    }
+    // --kind keeps only sections.
+    {
+        const result = try runCli(&.{
+            "search",
+            "lang:Optionals",
+            "--artifact",
+            artifact,
+            "--kind",
+            "section",
+            "--limit",
+            "1",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "lang:Optionals") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "(section)") != null);
+    }
+    // --mode exact returns only the resolved target.
+    {
+        const result = try runCli(&.{
+            "search",
+            "std.ArrayList",
+            "--artifact",
+            artifact,
+            "--mode",
+            "exact",
+            "--limit",
+            "1",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "std.ArrayList") != null);
+    }
+    // JSON envelope and the frozen hit keys.
+    {
+        const result = try runCli(&.{
+            "search",
+            "growable array",
+            "--artifact",
+            artifact,
+            "--limit",
+            "1",
+            "--json",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        var parsed = try std.json.parseFromSlice(
+            JsonSearch,
+            testing.allocator,
+            result.stdout,
+            .{ .allocate = .alloc_always },
+        );
+        defer parsed.deinit();
+        try testing.expectEqualStrings("growable array", parsed.value.query);
+        try testing.expectEqualStrings("auto", parsed.value.mode);
+        try testing.expectEqual(@as(u32, 1), parsed.value.total);
+        try testing.expectEqual(@as(usize, 1), parsed.value.hits.len);
+        const hit = parsed.value.hits[0];
+        try testing.expectEqualStrings("std.ArrayList", hit.id);
+        try testing.expectEqualStrings("symbol", hit.kind);
+        try testing.expectEqualStrings("lib/std/array_list.zig", hit.source.path.?);
+        try testing.expect(hit.matched_fields.len > 0);
+        try testing.expect(std.mem.indexOfScalar(u8, result.stdout, 0x1b) == null);
+    }
+    // Empty result: exit 0 with a plain message.
+    {
+        const result = try runCli(&.{ "search", "xyzzyplugh", "--artifact", artifact });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "no results") != null);
+    }
+}
+
+test "search_cli graph views on a fixture artifact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const artifact = try writeSearchFixture(tmp);
+    defer testing.allocator.free(artifact);
+
+    {
+        const result = try runCli(&.{ "neighbors", "std.ArrayList", "--artifact", artifact });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "neighbors of std.ArrayList") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "depth 1") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "member_of") != null);
+    }
+    {
+        const result = try runCli(&.{ "neighbors", "std.ArrayList", "--artifact", artifact, "--edge", "see_also" });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "see_also") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "member_of") == null);
+    }
+    {
+        const result = try runCli(&.{ "explain", "lang:Optionals", "--artifact", artifact });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "lang:Optionals") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "langref.html") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "examples:") != null);
+    }
+    {
+        const result = try runCli(&.{ "explain", "lang:Optionals", "--artifact", artifact, "--json" });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        const JsonExplanation = struct {
+            id: []const u8,
+            kind: []const u8,
+            source: JsonSource,
+            members: []const []const u8,
+            examples: []const []const u8,
+        };
+        var parsed = try std.json.parseFromSlice(
+            JsonExplanation,
+            testing.allocator,
+            result.stdout,
+            .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
+        );
+        defer parsed.deinit();
+        try testing.expectEqualStrings("lang:Optionals", parsed.value.id);
+        try testing.expectEqualStrings("section", parsed.value.kind);
+        try testing.expectEqualStrings("doc/langref.html", parsed.value.source.path.?);
+        try testing.expectEqual(@as(usize, 1), parsed.value.examples.len);
+    }
+    // Degenerate path and a one-hop path, JSON and human.
+    {
+        const result = try runCli(&.{ "path", "std.ArrayList", "std.ArrayList", "--artifact", artifact, "--json" });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        var parsed = try std.json.parseFromSlice(
+            JsonPath,
+            testing.allocator,
+            result.stdout,
+            .{ .allocate = .alloc_always },
+        );
+        defer parsed.deinit();
+        try testing.expect(parsed.value.found);
+        try testing.expectEqual(@as(usize, 0), parsed.value.hops.len);
+    }
+    {
+        const result = try runCli(&.{
+            "path",
+            "std.ArrayList",
+            "lang:Optionals",
+            "--artifact",
+            artifact,
+            "--json",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        var parsed = try std.json.parseFromSlice(
+            JsonPath,
+            testing.allocator,
+            result.stdout,
+            .{ .allocate = .alloc_always },
+        );
+        defer parsed.deinit();
+        try testing.expect(parsed.value.found);
+        try testing.expectEqual(@as(usize, 1), parsed.value.hops.len);
+        try testing.expectEqualStrings("member_of", parsed.value.hops[0].kind);
+    }
+    {
+        const result = try runCli(&.{ "path", "std.ArrayList", "lang:Isolated", "--artifact", artifact });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stdout, "no path from std.ArrayList") != null);
+    }
+    // `examples` is search restricted to example nodes, JSON included.
+    {
+        const result = try runCli(&.{
+            "examples",
+            "null safety",
+            "--artifact",
+            artifact,
+            "--limit",
+            "1",
+            "--json",
+        });
+        defer freeRunResult(result);
+        try testing.expectEqual(@as(u8, 0), result.code);
+        var parsed = try std.json.parseFromSlice(
+            JsonSearch,
+            testing.allocator,
+            result.stdout,
+            .{ .allocate = .alloc_always },
+        );
+        defer parsed.deinit();
+        try testing.expectEqual(@as(u32, 1), parsed.value.total);
+        try testing.expectEqual(@as(usize, 1), parsed.value.hits.len);
+        try testing.expectEqualStrings("example", parsed.value.hits[0].kind);
+        try testing.expectEqualStrings("example:lang:Optionals:0", parsed.value.hits[0].id);
+    }
+}
+
+test "search_cli real artifact ranks a growable array as std.ArrayList" {
+    try requireRealArtifact();
+    const result = try runCli(&.{ "search", "growable array", "--limit", "1" });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "std.ArrayList") != null);
+}
+
+test "search_cli rejects an unknown --kind as a usage error" {
+    const result = try runCli(&.{ "search", "anything", "--kind", "nonsense" });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 2), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "unknown kind 'nonsense'") != null);
+}
+
+test "search_cli reports a missing artifact as failure" {
+    const result = try runCli(&.{
+        "search",
+        "anything",
+        "--artifact",
+        ".zig-cache/no-such-artifact.zhg",
+    });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "cannot read artifact") != null);
+}
+
+test "search_cli reports a corrupt artifact as failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zhg", .data = "not a zhg artifact" });
+    const bad_path = try std.fs.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bad.zhg" });
+    defer testing.allocator.free(bad_path);
+
+    const result = try runCli(&.{ "search", "anything", "--artifact", bad_path });
+    defer freeRunResult(result);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "invalid artifact") != null);
 }
